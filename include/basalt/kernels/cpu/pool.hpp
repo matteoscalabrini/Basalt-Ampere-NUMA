@@ -374,14 +374,19 @@ private:
     std::vector<int> numa_group_, numa_lid_, numa_gsize_;
     struct alignas(64) NumaCounter { std::atomic<int> v{0}; };
     NumaCounter numa_gu_left_[kMaxNuma];
+    struct alignas(64) NumaNodeExp { std::atomic<int> gu_left[kMaxSplitMulti]; };
+    NumaNodeExp numa_gu_exp_left_[kMaxNuma];
+    NumaCounter numa_exp_ready_[kMaxSplitMulti];
     alignas(64) std::atomic<int> numa_nodes_ready_{0};
     // Dynamic host-thread assist for the under-populated NUMA node (e.g., Node 0 with 7 workers + host core 0)
     bool numa_host_assist_ = false;
+    bool numa_pipe_ = false;
     int numa_h_gu_chunk_ = 0;
     int numa_h_d_chunk_ = 0;
     alignas(64) std::atomic<int> numa_h_gu_next_{0};
     alignas(64) std::atomic<int> numa_h_gu_done_{0};
     alignas(64) std::atomic<int> numa_h_d_next_{0};
+    void prefetch_numa_down_until_ready(int e, int target, const uint8_t* p, size_t bytes) const;
     void drain_numa(int id, uint32_t epoch);
 };
 
