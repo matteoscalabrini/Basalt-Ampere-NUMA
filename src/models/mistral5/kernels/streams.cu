@@ -226,6 +226,130 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     }
 }
 
+// Vectorized 4-wide block-per-row step (256 threads = 8 warps = 1 warp/slice) for W in {3072, 4096} without q8_1.
+// Bit-exact against step_rows_kernel while using float4 coalesced memory ops, hoisted gate sigmoids, and a single CTA barrier.
+template <int Per>
+__global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArgs a) {
+    constexpr int W = kSplit * 128 * Per;
+    constexpr int kSliceVecs = 32 * Per;
+    __shared__ float s_wr[kStreams];
+    __shared__ float s_ret[kStreams];
+    __shared__ float s_f[2][kStreams];
+    __shared__ float2 slice_sum[kSplit];
+    const int tid = threadIdx.x;
+    if (tid < kStreams) {
+        if (a.write) {
+            s_wr[tid] = 2.0f * sigmoidf(a.write[tid]);
+            s_ret[tid] = 1.0f - a.max_forget * sigmoidf(-a.retain[tid]);
+        }
+        if (a.reads > 0) s_f[0][tid] = sigmoidf(a.read[0].logit[tid]);
+        if (a.reads > 1) s_f[1][tid] = sigmoidf(a.read[1].logit[tid]);
+    }
+    __syncthreads();
+    bk::pdl_wait();
+    const int r = (int) blockIdx.x;
+    const int sl = tid >> 5;
+    const int lane = tid & 31;
+    const int base_v = sl * kSliceVecs;
+    float* x = a.streams + (size_t) r * kStreams * W;
+    const bool has_w = a.write != nullptr;
+    const bool has_u2 = a.update2 != nullptr;
+    const bool r0_live = a.reads > 0;
+    const bool r1_live = a.reads > 1;
+    float4 o[2][Per];
+    float4 ss = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int k = 0; k < Per; ++k) {
+        const int iv = base_v + k * 32 + lane;
+        float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (has_w) {
+            u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[iv];
+            if (has_u2) {
+                const float4 u2 = reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[iv];
+                u.x += u2.x; u.y += u2.y; u.z += u2.z; u.w += u2.w;
+            }
+        }
+        float4 t0 = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 t1 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            float4* xp = reinterpret_cast<float4*>(x + (size_t) s * W) + iv;
+            float4 xs = *xp;
+            if (has_w) {
+                const float rs = s_ret[s], ws = s_wr[s];
+                xs.x = xs.x * rs + u.x * ws;
+                xs.y = xs.y * rs + u.y * ws;
+                xs.z = xs.z * rs + u.z * ws;
+                xs.w = xs.w * rs + u.w * ws;
+                *xp = xs;
+            }
+            if (r0_live) {
+                const float f0 = s_f[0][s];
+                t0.x += f0 * xs.x; t0.y += f0 * xs.y; t0.z += f0 * xs.z; t0.w += f0 * xs.w;
+            }
+            if (r1_live) {
+                const float f1 = s_f[1][s];
+                t1.x += f1 * xs.x; t1.y += f1 * xs.y; t1.z += f1 * xs.z; t1.w += f1 * xs.w;
+            }
+        }
+        if (r0_live) {
+            o[0][k] = t0;
+            ss.x += t0.x * t0.x; ss.y += t0.y * t0.y; ss.z += t0.z * t0.z; ss.w += t0.w * t0.w;
+        }
+        if (r1_live) o[1][k] = t1;
+    }
+    bk::pdl_launch_dependents();
+    if (!r0_live) return;
+    auto reduce_slice = [](float4 s) -> float {
+#pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) {
+            s.x += __shfl_xor_sync(0xffffffffu, s.x, off);
+            s.y += __shfl_xor_sync(0xffffffffu, s.y, off);
+            s.z += __shfl_xor_sync(0xffffffffu, s.z, off);
+            s.w += __shfl_xor_sync(0xffffffffu, s.w, off);
+        }
+        const float wsum = (s.x + s.z) + (s.y + s.w);
+        const float p0 = wsum;
+        const float p1 = __shfl_sync(0xffffffffu, wsum, 8);
+        const float p2 = __shfl_sync(0xffffffffu, wsum, 16);
+        const float p3 = __shfl_sync(0xffffffffu, wsum, 24);
+        float t = 0.f;
+        t += p0; t += p1; t += p2; t += p3;
+        return t;
+    };
+    const float st0 = reduce_slice(ss);
+    float st1 = 0.f;
+    if (r1_live) {
+        float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int k = 0; k < Per; ++k) {
+            const float4 t1 = o[1][k];
+            s.x += t1.x * t1.x; s.y += t1.y * t1.y; s.z += t1.z * t1.z; s.w += t1.w * t1.w;
+        }
+        st1 = reduce_slice(s);
+    }
+    if (lane == 0) slice_sum[sl] = make_float2(st0, st1);
+    __syncthreads();
+    float2 tot = make_float2(0.f, 0.f);
+#pragma unroll
+    for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
+    const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j >= a.reads) break;
+        const StreamRead& rd = a.read[j];
+        const float4* nrm4 = reinterpret_cast<const float4*>(rd.norm);
+#pragma unroll
+        for (int k = 0; k < Per; ++k) {
+            const int iv = base_v + k * 32 + lane;
+            const float4 nrm = nrm4[iv];
+            const float4 y = make_float4(o[j][k].x * inv[j] * nrm.x, o[j][k].y * inv[j] * nrm.y,
+                                         o[j][k].z * inv[j] * nrm.z, o[j][k].w * inv[j] * nrm.w);
+            reinterpret_cast<float4*>(rd.out + (size_t) r * W)[iv] = y;
+        }
+    }
+}
+
 // y = relu(cap tanh(x / cap))^2 and its q8_1 codes: a warp a block of 32 values
 __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict__ y, Q81* __restrict__ yq, int64_t n,
                                   float cap) {
@@ -255,7 +379,23 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         (write && !update))
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
-    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
+    bool any_q = false;
+    bool aligned_v4 = (width == 3072 || width == 4096) &&
+                      ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u) &&
+                      (!write || ((reinterpret_cast<uintptr_t>(update) & 15u) == 0u &&
+                                  (!update2 || (reinterpret_cast<uintptr_t>(update2) & 15u) == 0u)));
+    for (int j = 0; j < n_reads; ++j) {
+        a.read[j] = reads[j];
+        any_q = any_q || (reads[j].out_q != nullptr);
+        aligned_v4 = aligned_v4 && ((reinterpret_cast<uintptr_t>(reads[j].norm) & 15u) == 0u) &&
+                     (!reads[j].out || (reinterpret_cast<uintptr_t>(reads[j].out) & 15u) == 0u);
+    }
+    if (aligned_v4 && !any_q) {
+        if (width == 3072)
+            bk::launch_pdl(step_rows_v4_kernel<3>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
+        else
+            bk::launch_pdl(step_rows_v4_kernel<4>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
+    } else
 #if BASALT_CUDA_CC >= 90
     if (rows < kStepRowsFrom)
         bk::launch_pdl(step_kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
