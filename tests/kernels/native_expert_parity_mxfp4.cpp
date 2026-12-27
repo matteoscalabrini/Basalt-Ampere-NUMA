@@ -639,6 +639,66 @@ int check_gemma4(cudaStream_t s) {
                     name, (long long) GE, (long long) GF, (long long) FK, ec, eg, ecg, ok ? "ok" : "FAIL");
         failures += !ok;
     }
+    // Direct CUDA parity for quantize_q8_1_push_p2p vs quantize_q8_1_rows across VRAM + 4 peer-like dsts + mapped host.
+    {
+        std::mt19937 rng(0x981a50u);
+        std::normal_distribution<float> nd(0.0f, 1.5f);
+        struct Case { int64_t rows; int64_t cols; const char* tag; };
+        const Case cases[] = {{1, 7168, "T=1x7168"}, {6, 7168, "T=6x7168"}, {32, 7168, "T=32x7168"}, {3, 160, "T=3x160-fallback"}};
+        int qpush_bad = 0;
+        for (const Case& cs : cases) {
+            const size_t n = (size_t) (cs.rows * cs.cols);
+            const size_t q8_bytes = (n / 32u) * 36u;
+            std::vector<float> hx(n);
+            for (size_t i = 0; i < n; ++i) hx[i] = nd(rng);
+            if (n >= 64) {
+                for (int j = 0; j < 32; ++j) hx[j] = 0.0f;   // all-zero block
+                hx[32] = 1e6f;                               // clamping/large-scale block
+            }
+            float* dx = nullptr;
+            uint8_t *dref = nullptr, *dloc = nullptr, *dpeer[4] = {}, *hmap = nullptr, *dmap = nullptr;
+            cudaMalloc((void**) &dx, n * sizeof(float));
+            cudaMalloc((void**) &dref, q8_bytes);
+            cudaMalloc((void**) &dloc, q8_bytes);
+            for (int c = 0; c < 4; ++c) cudaMalloc((void**) &dpeer[c], q8_bytes);
+            cudaHostAlloc((void**) &hmap, q8_bytes, cudaHostAllocPortable | cudaHostAllocMapped);
+            cudaHostGetDevicePointer((void**) &dmap, hmap, 0);
+            cudaMemcpy(dx, hx.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemset(dref, 0xA5, q8_bytes);
+            cudaMemset(dloc, 0x5A, q8_bytes);
+            for (int c = 0; c < 4; ++c) cudaMemset(dpeer[c], 0x5A, q8_bytes);
+            std::memset(hmap, 0x5A, q8_bytes);
+
+            K::quantize_q8_1_rows(dx, cs.rows, cs.cols, dref, s);
+            void* dsts[5] = {dpeer[0], dpeer[1], dpeer[2], dpeer[3], dmap};
+            K::quantize_q8_1_push_p2p(dx, cs.rows, cs.cols, dloc, dsts, 5, s);
+            cudaStreamSynchronize(s);
+
+            std::vector<uint8_t> href(q8_bytes), hgot(q8_bytes);
+            cudaMemcpy(href.data(), dref, q8_bytes, cudaMemcpyDeviceToHost);
+            auto cmp = [&](const uint8_t* got, const char* where) {
+                if (std::memcmp(href.data(), got, q8_bytes) != 0) {
+                    std::printf("quantize_q8_1_push_p2p %s %s: mismatch! FAIL\n", cs.tag, where);
+                    ++qpush_bad;
+                }
+            };
+            cudaMemcpy(hgot.data(), dloc, q8_bytes, cudaMemcpyDeviceToHost);
+            cmp(hgot.data(), "local");
+            for (int c = 0; c < 4; ++c) {
+                cudaMemcpy(hgot.data(), dpeer[c], q8_bytes, cudaMemcpyDeviceToHost);
+                cmp(hgot.data(), "peer");
+            }
+            cmp(hmap, "mapped_host");
+
+            cudaFreeHost(hmap);
+            for (int c = 0; c < 4; ++c) cudaFree(dpeer[c]);
+            cudaFree(dloc);
+            cudaFree(dref);
+            cudaFree(dx);
+        }
+        std::printf("quantize_q8_1_push_p2p parity (4 shapes x 6 dsts): %s\n", qpush_bad ? "FAIL" : "ok");
+        failures += qpush_bad;
+    }
     return failures;
 }
 
