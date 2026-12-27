@@ -270,6 +270,7 @@ private:
     /// on the joiner).  A pool shared by two tiers (ExpertTierSpec::shared_pool) has its drivers take turns.
     std::binary_semaphore batch_gate_{1};
     std::atomic<bool> batch_held_{false};   // a start/finish pair holds the gate
+    bool try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share, uint32_t& ep);
     void run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n);   // the caller holds the gate
     int n_ = 0;
     /// Workers with id < active_ take work, the others block in `active_.wait`; written only while every worker is

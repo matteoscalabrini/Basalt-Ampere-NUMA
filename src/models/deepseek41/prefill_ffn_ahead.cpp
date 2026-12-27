@@ -2,6 +2,7 @@
 // read-ahead and the prefetch loop.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 #include "basalt/ggml/ggml.h"
+#include <cstdlib>
 
 namespace basalt::models::deepseek41 {
 
@@ -449,10 +450,17 @@ int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, 
 }
 
 void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host, const uint8_t* blob,
-                                     const std::vector<int32_t>& pairs, std::vector<int32_t>& tok_row) {
-    auto& j = jobs.emplace_back();
-    j.blob = blob;
-    for (int32_t p : pairs) {
+                                     const std::vector<int32_t>& pairs, std::vector<int32_t>& tok_row,
+                                     core::ExpertTier* tier, int tl, int expert) {
+    const int32_t numa_slot = (tier && tl >= 0 && expert >= 0) ? tier->numa_slot(tl, expert) : -1;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        if (i % (size_t) kernels::cpu::MAXT == 0) {
+            auto& j = jobs.emplace_back();
+            j.blob = blob;
+            if (numa_slot >= 0) tier->fill_numa_job_slot(tl, numa_slot, j, /*allow_dirty=*/i == 0);
+        }
+        auto& j = jobs.back();
+        const int32_t p = pairs[i];
         const int32_t token = p / g.n_used;
         int32_t& row = tok_row[(size_t) token];
         if (row < 0) {
@@ -489,16 +497,58 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     CpuRows& cpu = s.cpu;
     const bool use_mp = multi_peer();
     if (use_mp) ensure_multi_peer();
-    const bool skip_cpu = (split_share_ != nullptr || use_mp) && T >= 512;
+    static const bool env_numa_cpu = [] {
+        const char* e = std::getenv("BASALT_PREFILL_NUMA_CPU");
+        return !e || e[0] != '0';
+    }();
+    static const int env_numa_max_t = [] {
+        const char* e = std::getenv("BASALT_PREFILL_NUMA_MAX_T");
+        return (e && *e) ? std::max(0, std::atoi(e)) : 2048;
+    }();
+    static const int env_numa_max_rows = [] {
+        const char* e = std::getenv("BASALT_PREFILL_NUMA_MAX_ROWS");
+        return (e && *e) ? std::clamp(std::atoi(e), 1, 64) : 24;
+    }();
+    static const int env_numa_share_pct = [] {
+        const char* e = std::getenv("BASALT_PREFILL_NUMA_SHARE_PCT");
+        return (e && *e) ? std::clamp(std::atoi(e), 0, 50) : 25;
+    }();
+    const ExpertLayer& el_cpu = m_.pack().experts[(size_t) il];
+    const bool numa_cpu = env_numa_cpu && env_numa_share_pct > 0 && T <= env_numa_max_t &&
+                          tier_->pool() && tier_->pool()->numa_groups() >= 2 &&
+                          !el_cpu.has_per_expert() && el_cpu.gu_type == GGML_TYPE_MXFP4 &&
+                          el_cpu.d_type == GGML_TYPE_MXFP4 && host.share_rows >= 256;
+    const bool skip_cpu = !numa_cpu && (split_share_ != nullptr || use_mp) && T >= 512;
+    const int max_c = numa_cpu ? env_numa_max_rows : kCpuRows;
+    const int max_cpu_exp = numa_cpu ? std::max(1, pinned * env_numa_share_pct / 100) : pinned;
+    int cpu_exp = 0;
     std::vector<int32_t> tok_row((size_t) T, -1);
-    for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
+    for (int c = 1; !skip_cpu && c <= max_c; ++c) {
+        const int jobs_needed = (c + kernels::cpu::MAXT - 1) / kernels::cpu::MAXT;
         for (int e : used) {
             const core::ExpertTier::Source src = tier_->locate(tl, e);
             if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
+            if (numa_cpu && tier_->numa_slot(tl, e) < 0) continue;
             const int rows = (int) cpu.pair.size();
-            if (rows + c > pinned - (int) cpu.jobs.size() - 1 || rows + c > host.share_rows) break;
-            cpu.add(g_, host, src.pinned, by[(size_t) e], tok_row);
+            if (numa_cpu) {
+                if (cpu_exp >= max_cpu_exp || rows + c > host.share_rows ||
+                    (int) cpu.jobs.size() + jobs_needed > kernels::cpu::ExpertPool::kMaxSplitMulti)
+                    break;
+            } else {
+                if (rows + c > pinned - (int) cpu.jobs.size() - 1 || rows + c > host.share_rows) break;
+            }
+            cpu.add(g_, host, src.pinned, by[(size_t) e], tok_row, numa_cpu ? tier_ : nullptr, tl, e);
             stays[(size_t) e] = 1;
+            ++cpu_exp;
+        }
+    }
+    if (numa_cpu && tl == 0 && cpu_exp > 0) {
+        static int last_logged_T = 0;
+        if (T != last_logged_T) {
+            last_logged_T = T;
+            basalt::log::info("basalt deepseek41",
+                              "prefill NUMA CPU co-exec layer %d (T=%d): cpu_exp=%d/%d (rows=%zu, jobs=%zu, act_tok=%zu, max_c=%d)",
+                              il, T, cpu_exp, pinned, cpu.pair.size(), cpu.jobs.size(), cpu.act_tokens.size(), max_c);
         }
     }
 

@@ -1201,53 +1201,10 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     }
     pend_t0_ = std::chrono::steady_clock::now();
     idle_stop();
-    if (numa_G_ >= 2 && tune_low_ == 0 && active_.load(std::memory_order_acquire) == n_ &&
-        f.gu_type == GGML_TYPE_MXFP4 && f.d_type == GGML_TYPE_MXFP4 && f.d_act == GGML_TYPE_Q8_0 &&
-        f.n_ffk == f.n_ff && (f.n_ff % numa_G_ == 0) && ((f.n_ff / numa_G_) % 32 == 0) &&
-        (f.n_embd % numa_G_ == 0) && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
-        bool all_numa = true;
-        for (int i = 0; i < n; ++i) {
-            if (jobs[i].fmt != nullptr || jobs[i].numa_blobs[0] == nullptr) { all_numa = false; break; }
-        }
-        if (all_numa) {
-            nfmt_ = &f;
-            mjobs_ = jobs;
-            fused_n_ = n;
-            pend_gu_share_ = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
-            for (int g = 0; g < numa_G_; ++g)
-                numa_gu_left_[g].v.store(numa_gsize_arr_[g], std::memory_order_relaxed);
-            numa_nodes_ready_.store(0, std::memory_order_relaxed);
-            static const bool sparse_down_opt = [] {
-                const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
-                return e && e[0] == '1';
-            }();
-            const int g_ff = (int) f.n_ff / numa_G_;
-            const int g_d = (int) f.n_embd / numa_G_;
-            const bool sparse_down = sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() &&
-                                     mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
-            const int gu_ch = (g_ff % 12 == 0) ? 12
-                            : (g_ff % 16 == 0) ? 16
-                            : (g_ff % 8 == 0)  ? 8
-                                               : 0;
-            const int d_ch  = (g_d % 32 == 0)  ? 32
-                            : (g_d % 16 == 0)  ? 16
-                            : (g_d % 8 == 0)   ? 8
-                                               : 0;
-            numa_host_assist_ = (!sparse_down && numa_host_group_ >= 0 && gu_ch > 0 && d_ch > 0);
-            if (numa_host_assist_) {
-                numa_h_gu_chunk_ = gu_ch;
-                numa_h_d_chunk_ = d_ch;
-                numa_h_gu_next_.store(0, std::memory_order_relaxed);
-                numa_h_gu_done_.store(0, std::memory_order_relaxed);
-                numa_h_d_next_.store(0, std::memory_order_relaxed);
-            }
-            mode_.store(10, std::memory_order_release);
-            njobs_ = n_;
-            pend_epoch_ = begin_batch(n_);
-            pend_tasks_ = n_;
-            pend_n_ = n;
-            return true;
-        }
+    if (try_start_numa_batch(f, jobs, n, pend_gu_share_, pend_epoch_)) {
+        pend_tasks_ = n_;
+        pend_n_ = n;
+        return true;
     }
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     if (n_groups_ > 0) {
@@ -1316,14 +1273,84 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     batch_gate_.release();
 }
 
+bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share, uint32_t& ep) {
+    if (numa_G_ < 2 || tune_low_ != 0 || active_.load(std::memory_order_acquire) != n_ ||
+        f.gu_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.d_act != GGML_TYPE_Q8_0 ||
+        f.n_ffk != f.n_ff || (f.n_ff % numa_G_ != 0) || ((f.n_ff / numa_G_) % 32 != 0) ||
+        (f.n_embd % numa_G_ != 0) || !mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (jobs[i].fmt != nullptr || jobs[i].numa_blobs[0] == nullptr) return false;
+    }
+    // If a dirty expert was split across multiple MAXT jobs in this batch, disable dynamic host-assist chunking
+    // for this batch so every node copies and computes in deterministic job order without racing on the same rows.
+    bool has_dup_dirty = false;
+    for (int i = 0; i < n && !has_dup_dirty; ++i) {
+        if (jobs[i].numa_dirty == nullptr) continue;
+        for (int k = 0; k < n; ++k) {
+            if (k != i && jobs[k].numa_blobs[0] == jobs[i].numa_blobs[0]) {
+                has_dup_dirty = true;
+                break;
+            }
+        }
+    }
+    nfmt_ = &f;
+    mjobs_ = jobs;
+    fused_n_ = n;
+    gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
+    for (int g = 0; g < numa_G_; ++g)
+        numa_gu_left_[g].v.store(numa_gsize_arr_[g], std::memory_order_relaxed);
+    numa_nodes_ready_.store(0, std::memory_order_relaxed);
+    static const bool sparse_down_opt = [] {
+        const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
+        return e && e[0] == '1';
+    }();
+    const int g_ff = (int) f.n_ff / numa_G_;
+    const int g_d = (int) f.n_embd / numa_G_;
+    const bool sparse_down = sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() &&
+                             mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
+    const int gu_ch = (g_ff % 12 == 0) ? 12
+                    : (g_ff % 16 == 0) ? 16
+                    : (g_ff % 8 == 0)  ? 8
+                                       : 0;
+    const int d_ch  = (g_d % 32 == 0)  ? 32
+                    : (g_d % 16 == 0)  ? 16
+                    : (g_d % 8 == 0)   ? 8
+                                       : 0;
+    numa_host_assist_ = (!sparse_down && !has_dup_dirty && numa_host_group_ >= 0 && gu_ch > 0 && d_ch > 0);
+    if (numa_host_assist_) {
+        numa_h_gu_chunk_ = gu_ch;
+        numa_h_d_chunk_ = d_ch;
+        numa_h_gu_next_.store(0, std::memory_order_relaxed);
+        numa_h_gu_done_.store(0, std::memory_order_relaxed);
+        numa_h_d_next_.store(0, std::memory_order_relaxed);
+    }
+    mode_.store(10, std::memory_order_release);
+    njobs_ = n_;
+    ep = begin_batch(n_);
+    return true;
+}
+
 void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
+    idle_stop();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         const auto a = std::chrono::steady_clock::now();
         double gu_share = 0;
-        run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
+        uint32_t ep = 0;
+        if (try_start_numa_batch(f, jobs + b0, nb, gu_share, ep)) {
+            if (numa_host_assist_) drain(-1, ep);
+            wait_done(n_);
+            for (int e = 0; e < nb; ++e)
+                if (jobs[b0 + e].numa_dirty != nullptr) *jobs[b0 + e].numa_dirty = 0;
+            hstate_.store(kIdle, std::memory_order_relaxed);
+            hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+        } else {
+            run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
+        }
         // the three steps are not timed apart: the batch's time is shared out by the bytes of the two projections
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
         ms_multi_gu += ms * gu_share;

@@ -7,6 +7,7 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/numa.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -69,8 +70,8 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         all_stq = all_stq && is_stq;
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    // The CPU takes at most as many rows as there are pinned experts. Each distinct input serves at least one row.
-    share_rows = std::min(g.n_expert, prefillp::kShareRows);
+    // With NUMA sharding active, the CPU co-executes multi-row light RAM experts in short/medium chunks (up to kShareRows).
+    share_rows = platform::numa_shard_enabled() ? prefillp::kShareRows : std::min(g.n_expert, prefillp::kShareRows);
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;

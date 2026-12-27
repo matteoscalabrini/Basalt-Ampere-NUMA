@@ -61,7 +61,7 @@ struct CpuRows {
     std::vector<int32_t> act_tokens, pair;   // distinct input tokens, then one (token, slot) pair per output
 
     void add(const Geometry& g, const PromptHost& host, const uint8_t* blob, const std::vector<int32_t>& pairs,
-             std::vector<int32_t>& tok_row);
+             std::vector<int32_t>& tok_row, core::ExpertTier* tier = nullptr, int tl = -1, int expert = -1);
     void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool);
 };
 
