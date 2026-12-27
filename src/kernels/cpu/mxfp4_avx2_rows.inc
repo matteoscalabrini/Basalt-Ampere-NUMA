@@ -375,6 +375,25 @@ struct alignas(32) TokBufFast {
     __m256i y[kMaxT * kMaxBlks];
     float d[kMaxT * kMaxBlks];
     alignas(32) float bias[8 * kMaxBlks];
+    uint64_t tag = 0;
+    int nt = 0;
+    int nb = 0;
+    bool act_q8_1 = false;
+    const void* ptrs[kMaxT] = {};
+};
+
+// Per-token (d, bias) cache for gu_rows_fast within a single layer (prep_tag even & non-zero):
+// avoids repeating h2f + vpmaddubsw + vpmaddwd + horizontal reductions when multiple experts
+// in the same layer consume overlapping subsets of the window's T <= 32 activations.
+constexpr int kTokPrepCacheMax = 32;
+struct TokPrepCache {
+    uint64_t tag = 0;
+    int nb = 0;
+    bool act_q8_1 = false;
+    int count = 0;
+    const void* ptr[kTokPrepCacheMax] = {};
+    float d[kTokPrepCacheMax][kMaxBlks];
+    float bias[kTokPrepCacheMax][kMaxBlks];
 };
 
 TokBufFast* tok_buf_fast() {
@@ -382,8 +401,87 @@ TokBufFast* tok_buf_fast() {
     return &buf;
 }
 
+TokPrepCache* tok_prep_cache() {
+    alignas(32) static thread_local TokPrepCache cache;
+    return &cache;
+}
+
+inline int fast_pf_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("BASALT_MXFP4_PF_MODE");
+        if (!e || !e[0]) return 1;  // default: _MM_HINT_T0
+        if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) return 0;
+        if (std::strcmp(e, "nta") == 0 || std::strcmp(e, "2") == 0) return 2;
+        if (std::strcmp(e, "t1") == 0 || std::strcmp(e, "3") == 0) return 3;
+        return 1;
+    }();
+    return mode;
+}
+
+inline int fast_pf_ahead() {
+    static const int ahead = [] {
+        const char* e = std::getenv("BASALT_MXFP4_PF_AHEAD");
+        if (!e || !e[0]) return kPrefetchAhead;
+        const int v = std::atoi(e);
+        if (v < 0) return 0;
+        return v > 8192 ? 8192 : v;
+    }();
+    return ahead;
+}
+
+template <int PfMode>
+inline void pf_fast_line(const void* p) {
+    if constexpr (PfMode == 1) _mm_prefetch((const char*) p, _MM_HINT_T0);
+    else if constexpr (PfMode == 2) _mm_prefetch((const char*) p, _MM_HINT_NTA);
+    else if constexpr (PfMode == 3) _mm_prefetch((const char*) p, _MM_HINT_T1);
+}
+
 template <int NT, typename BlkT>
-inline void prep_tokens_fast(const BlkT* const* y, int nb, TokBufFast* tb) {
+inline void prep_tokens_fast(const BlkT* const* y, int nb, TokBufFast* tb, uint64_t prep_tag, bool act_q8_1) {
+    if (prep_tag != 0 && tb->tag == prep_tag && tb->nt == NT && tb->nb == nb && tb->act_q8_1 == act_q8_1) {
+        bool same = true;
+        for (int t = 0; t < NT; ++t) {
+            if (tb->ptrs[t] != (const void*) y[t]) { same = false; break; }
+        }
+        if (same) return;
+    }
+
+    const bool use_tok_cache = (prep_tag != 0) && ((prep_tag & 1ull) == 0ull);
+    int cslot[NT];
+    bool chit[NT];
+    TokPrepCache* pc = nullptr;
+    if (use_tok_cache) {
+        pc = tok_prep_cache();
+        if (pc->tag != prep_tag || pc->nb != nb || pc->act_q8_1 != act_q8_1) {
+            pc->tag = prep_tag;
+            pc->nb = nb;
+            pc->act_q8_1 = act_q8_1;
+            pc->count = 0;
+        }
+        for (int t = 0; t < NT; ++t) {
+            const void* p = (const void*) y[t];
+            int found = -1;
+            for (int c = 0; c < pc->count; ++c) {
+                if (pc->ptr[c] == p) { found = c; break; }
+            }
+            if (found >= 0) {
+                chit[t] = true;
+                cslot[t] = found;
+            } else {
+                chit[t] = false;
+                if (pc->count < kTokPrepCacheMax) {
+                    const int s = pc->count++;
+                    pc->ptr[s] = p;
+                    cslot[t] = s;
+                } else {
+                    cslot[t] = -1;
+                }
+            }
+        }
+    } else {
+        for (int t = 0; t < NT; ++t) { chit[t] = false; cslot[t] = -1; }
+    }
+
     const __m256i bias12 = _mm256_set1_epi8(12);
 #if BASALT_MXFP4_VNNI
     const __m256i zero = _mm256_setzero_si256();
@@ -397,6 +495,12 @@ inline void prep_tokens_fast(const BlkT* const* y, int nb, TokBufFast* tb) {
         for (int t = 0; t < NT; ++t) {
             const __m256i q = _mm256_loadu_si256((const __m256i*) y[t][b].qs);
             dy[t] = q;
+            if (chit[t]) {
+                const int s = cslot[t];
+                fd[t] = pc->d[s][b];
+                fb[t] = pc->bias[s][b];
+                continue;
+            }
             const float dv = h2f(y[t][b].d);
             fd[t] = dv;
 #if BASALT_MXFP4_VNNI
@@ -407,14 +511,26 @@ inline void prep_tokens_fast(const BlkT* const* y, int nb, TokBufFast* tb) {
             const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s8), _mm256_extracti128_si256(s8, 1));
             const __m128i s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
             const __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(0, 1, 0, 1)));
-            fb[t] = (float) _mm_cvtsi128_si32(s1) * dv;
+            const float bv = (float) _mm_cvtsi128_si32(s1) * dv;
+            fb[t] = bv;
+            if (cslot[t] >= 0) {
+                const int s = cslot[t];
+                pc->d[s][b] = dv;
+                pc->bias[s][b] = bv;
+            }
         }
         for (int t = NT; t < 8; ++t) fb[t] = 0.0f;
     }
+
+    tb->tag = prep_tag;
+    tb->nt = NT;
+    tb->nb = nb;
+    tb->act_q8_1 = act_q8_1;
+    for (int t = 0; t < NT; ++t) tb->ptrs[t] = (const void*) y[t];
 }
 
-template <int R>
-inline void fast_dot_1tok(const block_mxfp4* const* w, int nb, const TokBufFast* tb, float (*res)[kMaxT]) {
+template <int R, int PfMode>
+inline void fast_dot_1tok(const block_mxfp4* const* w, int nb, const TokBufFast* tb, float (*res)[kMaxT], int ahead) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -435,6 +551,11 @@ inline void fast_dot_1tok(const block_mxfp4* const* w, int nb, const TokBufFast*
     const float* td = tb->d;
     const float* tb_bias = tb->bias;
     for (int b = 0; b < nb; ++b) {
+        if constexpr (PfMode != 0) {
+            if ((b & 3) == 0) {
+                for (int k = 0; k < R; ++k) pf_fast_line<PfMode>((const char*) wp[k] + ahead);
+            }
+        }
         const __m256i y = ty[b];
         const __m256 dv = _mm256_broadcast_ss(td + b);
         const float bf = tb_bias[(size_t) b * 8];
@@ -455,9 +576,9 @@ inline void fast_dot_1tok(const block_mxfp4* const* w, int nb, const TokBufFast*
     for (int k = 0; k < R; ++k) res[k][0] = hsum8(acc[k]) + bsum[k];
 }
 
-template <int NT>
+template <int NT, int PfMode>
 inline void fast_tile_1row(const block_mxfp4* p0, int len, const __m256i* ty, const float* td, const float* tb_bias,
-                           __m256* acc_io, __m256& bacc_io) {
+                           __m256* acc_io, __m256& bacc_io, int ahead) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -471,6 +592,9 @@ inline void fast_tile_1row(const block_mxfp4* p0, int len, const __m256i* ty, co
     __m256 bacc = bacc_io;
 
     for (int b = 0; b < len; ++b) {
+        if constexpr (PfMode != 0) {
+            if ((b & 3) == 0) pf_fast_line<PfMode>((const char*) p0 + ahead);
+        }
         const __m256i wu = decode_blk(p0, values, m4b, nibble);
         const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
         bacc = _mm256_fmadd_ps(sv, _mm256_load_ps(tb_bias), bacc);
@@ -492,10 +616,10 @@ inline void fast_tile_1row(const block_mxfp4* p0, int len, const __m256i* ty, co
     bacc_io = bacc;
 }
 
-template <int NT>
+template <int NT, int PfMode>
 inline void fast_tile_2row(const block_mxfp4* p0, const block_mxfp4* p1, int len, const __m256i* ty, const float* td,
                            const float* tb_bias, __m256* acc0_io, __m256* acc1_io, __m256& bacc0_io,
-                           __m256& bacc1_io) {
+                           __m256& bacc1_io, int ahead) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -513,6 +637,12 @@ inline void fast_tile_2row(const block_mxfp4* p0, const block_mxfp4* p1, int len
     __m256 b1 = bacc1_io;
 
     for (int b = 0; b < len; ++b) {
+        if constexpr (PfMode != 0) {
+            if ((b & 3) == 0) {
+                pf_fast_line<PfMode>((const char*) p0 + ahead);
+                pf_fast_line<PfMode>((const char*) p1 + ahead);
+            }
+        }
         const __m256i wu0 = decode_blk(p0, values, m4b, nibble);
         const __m256i wu1 = decode_blk(p1, values, m4b, nibble);
         const __m256 sv0 = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
@@ -547,10 +677,10 @@ inline void fast_tile_2row(const block_mxfp4* p0, const block_mxfp4* p1, int len
     bacc1_io = b1;
 }
 
-template <int R, int NT>
-inline void fast_dot_rows(const block_mxfp4* const* w, int nb, const TokBufFast* tb, float (*res)[kMaxT]) {
+template <int R, int NT, int PfMode>
+inline void fast_dot_rows_pf(const block_mxfp4* const* w, int nb, const TokBufFast* tb, float (*res)[kMaxT], int ahead) {
     if constexpr (NT == 1) {
-        fast_dot_1tok<R>(w, nb, tb, res);
+        fast_dot_1tok<R, PfMode>(w, nb, tb, res, ahead);
         return;
     }
     constexpr int kFuse2MaxT = BASALT_MXFP4_VNNI ? 3 : 2;
@@ -568,12 +698,26 @@ inline void fast_dot_rows(const block_mxfp4* const* w, int nb, const TokBufFast*
         const float* tb_bias = tb->bias + (size_t) b0 * 8;
         if constexpr (NT <= kFuse2MaxT && R >= 2) {
             for (int k = 0; k < R; k += 2) {
-                fast_tile_2row<NT>(w[k] + b0, w[k + 1] + b0, len, ty, td, tb_bias, acc[k], acc[k + 1], bacc[k],
-                                   bacc[k + 1]);
+                if constexpr (PfMode != 0) {
+                    if (k + 2 < R) {
+                        pf_fast_line<PfMode>(w[k + 2] + b0);
+                        pf_fast_line<PfMode>(w[k + 3] + b0);
+                    }
+                }
+                fast_tile_2row<NT, PfMode>(w[k] + b0, w[k + 1] + b0, len, ty, td, tb_bias, acc[k], acc[k + 1], bacc[k],
+                                           bacc[k + 1], ahead);
             }
         } else {
             for (int k = 0; k < R; ++k) {
-                fast_tile_1row<NT>(w[k] + b0, len, ty, td, tb_bias, acc[k], bacc[k]);
+                if constexpr (PfMode != 0) {
+                    const block_mxfp4* nxt =
+                        (k + 1 < R) ? (w[k + 1] + b0) : ((b0 + step < nb) ? (w[0] + b0 + step) : nullptr);
+                    if (nxt) {
+                        pf_fast_line<PfMode>(nxt);
+                        pf_fast_line<PfMode>((const char*) nxt + 64);
+                    }
+                }
+                fast_tile_1row<NT, PfMode>(w[k] + b0, len, ty, td, tb_bias, acc[k], bacc[k], ahead);
             }
         }
     }
@@ -584,20 +728,33 @@ inline void fast_dot_rows(const block_mxfp4* const* w, int nb, const TokBufFast*
     }
 }
 
+template <int R, int NT>
+inline void fast_dot_rows(const block_mxfp4* const* w, int nb, const TokBufFast* tb, float (*res)[kMaxT], int pf_mode,
+                          int ahead) {
+    switch (pf_mode) {
+        case 1: fast_dot_rows_pf<R, NT, 1>(w, nb, tb, res, ahead); break;
+        case 2: fast_dot_rows_pf<R, NT, 2>(w, nb, tb, res, ahead); break;
+        case 3: fast_dot_rows_pf<R, NT, 3>(w, nb, tb, res, ahead); break;
+        default: fast_dot_rows_pf<R, NT, 0>(w, nb, tb, res, 0); break;
+    }
+}
+
 template <int NT>
 void gu_rows_fast(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu, const void* const* act,
-                  float* const* ff, int r0, int r1, bool act_q8_1) {
+                  float* const* ff, int r0, int r1, bool act_q8_1, uint64_t prep_tag) {
     const int nb = n / QK_MXFP4;
     TokBufFast* tb = tok_buf_fast();
     if (act_q8_1) {
         const CpuQ81Blk* y[NT];
         for (int t = 0; t < NT; ++t) y[t] = (const CpuQ81Blk*) act[t];
-        prep_tokens_fast<NT>(y, nb, tb);
+        prep_tokens_fast<NT>(y, nb, tb, prep_tag, true);
     } else {
         const block_q8_0* y[NT];
         for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
-        prep_tokens_fast<NT>(y, nb, tb);
+        prep_tokens_fast<NT>(y, nb, tb, prep_tag, false);
     }
+    const int pf_mode = fast_pf_mode();
+    const int ahead = fast_pf_ahead();
     int r = r0;
     float res4[4][kMaxT];
     for (; r + 2 <= r1; r += 2) {
@@ -607,7 +764,7 @@ void gu_rows_fast(const uint8_t* blob, size_t gu_row, size_t up_off, int n, cons
             (const block_mxfp4*) (blob + (size_t) (r + 1) * gu_row),
             (const block_mxfp4*) (blob + up_off + (size_t) (r + 1) * gu_row),
         };
-        fast_dot_rows<4, NT>(w4, nb, tb, res4);
+        fast_dot_rows<4, NT>(w4, nb, tb, res4, pf_mode, ahead);
         for (int t = 0; t < NT; ++t) {
             ff[t][r] = swiglu(glu, res4[0][t], res4[1][t]);
             ff[t][r + 1] = swiglu(glu, res4[2][t], res4[3][t]);
@@ -619,25 +776,27 @@ void gu_rows_fast(const uint8_t* blob, size_t gu_row, size_t up_off, int n, cons
             (const block_mxfp4*) (blob + (size_t) r * gu_row),
             (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row),
         };
-        fast_dot_rows<2, NT>(w2, nb, tb, res2);
+        fast_dot_rows<2, NT>(w2, nb, tb, res2, pf_mode, ahead);
         for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, res2[0][t], res2[1][t]);
     }
 }
 
 template <int NT>
 void down_rows_fast(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
-                    int r1, bool act_q8_1) {
+                    int r1, bool act_q8_1, uint64_t prep_tag) {
     const int nb = n / QK_MXFP4;
     TokBufFast* tb = tok_buf_fast();
     if (act_q8_1) {
         const CpuQ81Blk* y[NT];
         for (int t = 0; t < NT; ++t) y[t] = (const CpuQ81Blk*) act[t];
-        prep_tokens_fast<NT>(y, nb, tb);
+        prep_tokens_fast<NT>(y, nb, tb, prep_tag, true);
     } else {
         const block_q8_0* y[NT];
         for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
-        prep_tokens_fast<NT>(y, nb, tb);
+        prep_tokens_fast<NT>(y, nb, tb, prep_tag, false);
     }
+    const int pf_mode = fast_pf_mode();
+    const int ahead = fast_pf_ahead();
     int r = r0;
     float res4[4][kMaxT];
     for (; r + 4 <= r1; r += 4) {
@@ -647,7 +806,7 @@ void down_rows_fast(const uint8_t* w0, size_t row_bytes, int n, const void* cons
             (const block_mxfp4*) (w0 + (size_t) (r + 2) * row_bytes),
             (const block_mxfp4*) (w0 + (size_t) (r + 3) * row_bytes),
         };
-        fast_dot_rows<4, NT>(w4, nb, tb, res4);
+        fast_dot_rows<4, NT>(w4, nb, tb, res4, pf_mode, ahead);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res4[0][t];
             out[t][r + 1] = res4[1][t];
@@ -661,7 +820,7 @@ void down_rows_fast(const uint8_t* w0, size_t row_bytes, int n, const void* cons
             (const block_mxfp4*) (w0 + (size_t) r * row_bytes),
             (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes),
         };
-        fast_dot_rows<2, NT>(w2, nb, tb, res2);
+        fast_dot_rows<2, NT>(w2, nb, tb, res2, pf_mode, ahead);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res2[0][t];
             out[t][r + 1] = res2[1][t];
@@ -671,7 +830,7 @@ void down_rows_fast(const uint8_t* w0, size_t row_bytes, int n, const void* cons
     if (r < r1) {
         float res1[1][kMaxT];
         const block_mxfp4* w1[1] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes)};
-        fast_dot_rows<1, NT>(w1, nb, tb, res1);
+        fast_dot_rows<1, NT>(w1, nb, tb, res1, pf_mode, ahead);
         for (int t = 0; t < NT; ++t) out[t][r] = res1[0][t];
     }
 }
@@ -721,41 +880,42 @@ void BASALT_MXFP4_EXPORT(mxfp4_256_down_rows)(const uint8_t* w, size_t row_bytes
 
 void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows_fast)(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                                                  const SwiGlu& glu, const void* const* act, int nt, float* const* ff,
-                                                 int r0, int r1, bool act_q8_1) {
+                                                 int r0, int r1, bool act_q8_1, uint64_t prep_tag) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;
         float* const* o = ff + t0;
         switch (k) {
-            case 1: gu_rows_fast<1>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1); break;
-            case 2: gu_rows_fast<2>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1); break;
-            case 3: gu_rows_fast<3>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1); break;
-            case 4: gu_rows_fast<4>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1); break;
-            case 5: gu_rows_fast<5>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1); break;
-            case 6: gu_rows_fast<6>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1); break;
-            case 7: gu_rows_fast<7>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1); break;
-            case 8: gu_rows_fast<8>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1); break;
+            case 1: gu_rows_fast<1>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 2: gu_rows_fast<2>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 3: gu_rows_fast<3>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 4: gu_rows_fast<4>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 5: gu_rows_fast<5>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 6: gu_rows_fast<6>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 7: gu_rows_fast<7>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 8: gu_rows_fast<8>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
         }
     }
 }
 
 void BASALT_MXFP4_EXPORT(mxfp4_256_down_rows_fast)(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
-                                                   int nt, float* const* out, int r0, int r1, bool act_q8_1) {
+                                                   int nt, float* const* out, int r0, int r1, bool act_q8_1,
+                                                   uint64_t prep_tag) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;
         float* const* o = out + t0;
         switch (k) {
-            case 1: down_rows_fast<1>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
-            case 2: down_rows_fast<2>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
-            case 3: down_rows_fast<3>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
-            case 4: down_rows_fast<4>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
-            case 5: down_rows_fast<5>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
-            case 6: down_rows_fast<6>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
-            case 7: down_rows_fast<7>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
-            case 8: down_rows_fast<8>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
+            case 1: down_rows_fast<1>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 2: down_rows_fast<2>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 3: down_rows_fast<3>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 4: down_rows_fast<4>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 5: down_rows_fast<5>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 6: down_rows_fast<6>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 7: down_rows_fast<7>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+            case 8: down_rows_fast<8>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
         }
     }
 }
