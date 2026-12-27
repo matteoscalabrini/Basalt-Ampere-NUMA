@@ -211,6 +211,38 @@ void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, voi
     check("quantize_q8_1_rows_copy");
 }
 
+void quantize_q8_1_push_p2p(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* const* dsts, int n_dst,
+                            void* stream, bool lead_fm) {
+    const long long n = (long long) n_rows * n_cols;
+    if (n <= 0 || y == nullptr) return;
+    Q8PushDsts d{};
+    int n_out = 0;
+    d.p[n_out++] = y;
+    for (int i = 0; i < n_dst && n_out < Q8PushDsts::kMax; ++i) {
+        if (dsts[i] != nullptr) d.p[n_out++] = dsts[i];
+    }
+    bool aligned = (n % 128) == 0 && n_dst + 1 <= Q8PushDsts::kMax;
+    for (int i = 0; aligned && i < n_out; ++i) {
+        aligned = (reinterpret_cast<uintptr_t>(d.p[i]) & 15u) == 0u;
+    }
+    if (aligned) {
+        const unsigned blocks = (unsigned) (n / 128);
+        if (lead_fm)
+            quantize_q8_1_push_p2p_kernel<true><<<blocks, 128, 0, (cudaStream_t) stream>>>(x, n, d, n_out);
+        else
+            quantize_q8_1_push_p2p_kernel<false><<<blocks, 128, 0, (cudaStream_t) stream>>>(x, n, d, n_out);
+        check("quantize_q8_1_push_p2p");
+        return;
+    }
+    quantize_q8_1_rows(x, n_rows, n_cols, y, stream, lead_fm);
+    const size_t q8_bytes = (size_t) (n / 32) * sizeof(block_q8_1);
+    for (int i = 0; i < n_dst; ++i) {
+        if (dsts[i] != nullptr)
+            cudaMemcpyAsync(dsts[i], y, q8_bytes, cudaMemcpyDefault, (cudaStream_t) stream);
+    }
+    check("quantize_q8_1_push_p2p");
+}
+
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const size_t rb = iq_row_bytes(t, n_in);
     cudaStream_t s = (cudaStream_t) stream;

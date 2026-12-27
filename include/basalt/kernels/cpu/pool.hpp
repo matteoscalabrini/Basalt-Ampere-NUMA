@@ -51,6 +51,8 @@ struct ExpertJobMulti {
     const uint8_t* numa_blobs[8] = {};
     /// non-null when the NUMA shard slot is dirty from a GPU/peer eviction; workers copy their disjoint rows in parallel.
     uint8_t* numa_dirty = nullptr;
+    /// true when `nact` points directly to GPU-quantized `block_q8_1` (36 B/block) rather than CPU `block_q8_0` (34 B).
+    bool act_q8_1 = false;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the

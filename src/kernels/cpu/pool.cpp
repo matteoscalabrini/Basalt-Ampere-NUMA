@@ -611,8 +611,8 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
     auto run_gu = [&](const ExpertJobMulti& j, float* const* ff_off, int r0, int r1) {
         const bool use_fast = !mxfp4_exact && j.nt >= 2;
         if (gateless) {
-            if (use_fast) mxfp4_256_down_rows_fast(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1);
-            else mxfp4_256_down_rows(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1);
+            if (use_fast) mxfp4_256_down_rows_fast(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1, j.act_q8_1);
+            else mxfp4_256_down_rows(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1, j.act_q8_1);
             const float cap = f.relu2_cap;
             const bool fin = std::isfinite(cap);
             for (int t = 0; t < j.nt; ++t) {
@@ -624,8 +624,8 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                 }
             }
         } else {
-            if (use_fast) mxfp4_256_gu_rows_fast(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1);
-            else mxfp4_256_gu_rows(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1);
+            if (use_fast) mxfp4_256_gu_rows_fast(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1, j.act_q8_1);
+            else mxfp4_256_gu_rows(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1, j.act_q8_1);
         }
     };
     auto run_down = [&](const ExpertJobMulti& j, const void* const* hqp, float* const* out_off, int r0, int r1) {
@@ -972,7 +972,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
     }
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
-    native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
+    native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1, j.act_q8_1);
 }
 
 void ExpertPool::native_down_range(int e, int r0, int r1) {

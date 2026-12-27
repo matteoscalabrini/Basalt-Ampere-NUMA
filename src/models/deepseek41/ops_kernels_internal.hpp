@@ -133,6 +133,7 @@ struct CardScratch {
     uint32_t* d_peer_join = nullptr;                 // on-card per-peer completion words signaled via P2P (tail of ex_rows)
     void* peer_q8_dst[PeerArms::kMax] = {};          // remote peer d_q8_ pointers pushed via posted P2P writes in stage_rows
     int n_peer_q8_dst = 0;
+    bool host_q8_push = false;                       // true when stage_rows pushes Q8_1 directly to d_x_host_ (zero CPU quant)
     uint32_t join_seq = 0;                           // the value h_join was last armed with
     uint32_t peer_join_seq = 0;                      // the value d_peer_join words were last armed with
     int pending_pump = 0;                            // deferred promotion pieces to pump during next layer's head_g_
@@ -367,6 +368,7 @@ private:
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
     void* peer_q8_dst_[PeerArms::kMax] = {};
     int n_peer_q8_dst_ = 0;
+    bool host_q8_push_ = false;
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token

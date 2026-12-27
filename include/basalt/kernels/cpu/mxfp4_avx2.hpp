@@ -20,37 +20,40 @@ void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff);
 bool mxfp4_256_fits(int n_embd, int n_ff) noexcept;
 
 /// ff[t][r] = swiglu(glu, gate_r . a[t], up_r . a[t]) for rows [r0, r1); gate rows at blob, up at blob + up_off.
+/// `act_q8_1`: when true, `act[t]` points to GPU-produced `block_q8_1` (36 B/block) instead of `block_q8_0` (34 B).
 void mxfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                       const void* const* act, int nt, float* const* ff, int r0, int r1);
+                       const void* const* act, int nt, float* const* ff, int r0, int r1, bool act_q8_1 = false);
 
 /// out[t][r] = w_r . a[t] for rows [r0, r1).
 void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                         int r0, int r1);
+                         int r0, int r1, bool act_q8_1 = false);
 
 /// Explicit ISA rungs (`_base`: AVX2 vpmaddubsw+vpmaddwd; `_vnni`: AVX-VNNI vpdpbusd behind cpu_avxvnni_ok).
 void mxfp4_256_gu_rows_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                            const void* const* act, int nt, float* const* ff, int r0, int r1);
+                            const void* const* act, int nt, float* const* ff, int r0, int r1, bool act_q8_1 = false);
 void mxfp4_256_gu_rows_vnni(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                            const void* const* act, int nt, float* const* ff, int r0, int r1);
+                            const void* const* act, int nt, float* const* ff, int r0, int r1, bool act_q8_1 = false);
 void mxfp4_256_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                              float* const* out, int r0, int r1);
+                              float* const* out, int r0, int r1, bool act_q8_1 = false);
 void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                              float* const* out, int r0, int r1);
+                              float* const* out, int r0, int r1, bool act_q8_1 = false);
 
 /// Factored-bias, L1D K-tiled single-pass MXFP4 multi-token rows (bitwise invariant across nt=1..8 and row splits,
 /// within ~1e-6 FP32 of ggml's two-accumulator dot; eliminates per-token 32B seed loads & strided double weight scans).
 void mxfp4_256_gu_rows_fast(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                            const void* const* act, int nt, float* const* ff, int r0, int r1);
+                            const void* const* act, int nt, float* const* ff, int r0, int r1, bool act_q8_1 = false);
 void mxfp4_256_down_rows_fast(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                              float* const* out, int r0, int r1);
+                              float* const* out, int r0, int r1, bool act_q8_1 = false);
 void mxfp4_256_gu_rows_fast_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                                 const void* const* act, int nt, float* const* ff, int r0, int r1);
+                                 const void* const* act, int nt, float* const* ff, int r0, int r1,
+                                 bool act_q8_1 = false);
 void mxfp4_256_gu_rows_fast_vnni(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                                 const void* const* act, int nt, float* const* ff, int r0, int r1);
+                                 const void* const* act, int nt, float* const* ff, int r0, int r1,
+                                 bool act_q8_1 = false);
 void mxfp4_256_down_rows_fast_base(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                                   float* const* out, int r0, int r1);
+                                   float* const* out, int r0, int r1, bool act_q8_1 = false);
 void mxfp4_256_down_rows_fast_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                                   float* const* out, int r0, int r1);
+                                   float* const* out, int r0, int r1, bool act_q8_1 = false);
 
 /// Column-major sparse W_down in AVX2 + FMA: out[t][r] = sum_c w[r][c] * ff[t][c] in FP32 for rows [r0, r1)
 /// (multiples of 64), reading only columns where some token's ff[t][c] != 0. Requires mxfp4_sparse_down_fits and cpu_avx2_ok().
@@ -61,25 +64,29 @@ void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff,
 
 inline bool mxfp4_256_fits(int, int) noexcept { return false; }
 inline void mxfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*,
-                              int, int) {}
-inline void mxfp4_256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+                              int, int, bool = false) {}
+inline void mxfp4_256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int,
+                                bool = false) {}
 inline void mxfp4_256_gu_rows_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
-                                   float* const*, int, int) {}
+                                   float* const*, int, int, bool = false) {}
 inline void mxfp4_256_gu_rows_vnni(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
-                                   float* const*, int, int) {}
-inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
-inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+                                   float* const*, int, int, bool = false) {}
+inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int,
+                                     bool = false) {}
+inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int,
+                                     bool = false) {}
 inline void mxfp4_256_gu_rows_fast(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
-                                   float* const*, int, int) {}
-inline void mxfp4_256_down_rows_fast(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+                                   float* const*, int, int, bool = false) {}
+inline void mxfp4_256_down_rows_fast(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int,
+                                     bool = false) {}
 inline void mxfp4_256_gu_rows_fast_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
-                                        float* const*, int, int) {}
+                                        float* const*, int, int, bool = false) {}
 inline void mxfp4_256_gu_rows_fast_vnni(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
-                                        float* const*, int, int) {}
+                                        float* const*, int, int, bool = false) {}
 inline void mxfp4_256_down_rows_fast_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int,
-                                          int) {}
+                                          int, bool = false) {}
 inline void mxfp4_256_down_rows_fast_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int,
-                                          int) {}
+                                          int, bool = false) {}
 inline void mxfp4_256_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {}
 
 #endif

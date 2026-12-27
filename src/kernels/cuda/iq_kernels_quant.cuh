@@ -68,6 +68,38 @@ __global__ void quantize_q8_1_copy_kernel(const float* __restrict__ x, block_q8_
     q8_1_store_by<LEAD>(x[i], y, i);
 }
 
+struct Q8PushDsts {
+    static constexpr int kMax = 10;
+    void* p[kMax];
+};
+
+// Fused Q8_1 quantization + parallel coalesced 16-byte (uint4) broadcast to local VRAM, peer GPUs, and/or mapped host.
+// Each 128-thread CTA (4 warps) produces 4 block_q8_1 = 144 bytes = 9 uint4s in shared memory, then all 4 warps write
+// disjoint destinations in parallel via 9 coalesced uint4 stores (zero local HBM readback, 1 launch instead of 3).
+template<bool LEAD = false>
+__global__ void __launch_bounds__(128) quantize_q8_1_push_p2p_kernel(const float* __restrict__ x, long long n,
+                                                                     Q8PushDsts dst, int n_out) {
+    static_assert(sizeof(block_q8_1) == 36, "block_q8_1 size must be 36 bytes");
+    static_assert(4 * sizeof(block_q8_1) == 9 * sizeof(uint4), "4 q8_1 blocks must equal 9 uint4s");
+    __shared__ alignas(16) uint8_t smem[4 * sizeof(block_q8_1)];
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const long long i = (long long) blockIdx.x * 128 + tid;
+    if (i < n) {
+        q8_1_store_by<LEAD>(x[i], reinterpret_cast<block_q8_1*>(smem), (long long) tid);
+    }
+    __syncthreads();
+    const uint4* sv = reinterpret_cast<const uint4*>(smem);
+    const long long vec_base = (long long) blockIdx.x * 9;
+    if (lane < 9) {
+        const uint4 v = sv[lane];
+        for (int d = warp; d < n_out; d += 4) {
+            reinterpret_cast<uint4*>(dst.p[d])[vec_base + lane] = v;
+        }
+    }
+}
+
 // swiglu_entries_kernel and quantize_q8_1_kernel in one pass, over the call's own entries only:
 // [grp_start[0], grp_start[*n_groups]) (a call's entries are contiguous; the verify window's PCIe call starts after
 // its VRAM call) instead of all cap_entries twice - nothing reads the others: the down kernel reads its groups'.

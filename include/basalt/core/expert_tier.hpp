@@ -303,14 +303,16 @@ public:
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
     /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
     /// `reading` picks the experts being read instead of the others: they start once finish_cpu and await_reads returned.
-    void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false);
+    void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false,
+                   bool act_q8_1 = false);
     /// The same over a window: `x` holds a row per token and each expert i runs over the rows `use[i]` names, into those
     /// rows of `rows`.
     void start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading = false);
     /// The same over a window of up to kMaxRows rows: expert i runs over the entries [start[i], start[i + 1]), entry j being
     /// token tok[j]'s row and output row row[j]. An expert of more rows than a CPU job takes is several jobs of one blob.
+    /// `act_q8_1`: when true, `x` already holds GPU-quantized `block_q8_1` rows (36 B per 32 vals), skipping CPU quantization.
     void start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row, float* rows,
-                        bool reading = false);
+                        bool reading = false, bool act_q8_1 = false);
     void finish_cpu();
     /// The promotions' copies, and the second card's exchanges, wait for the bus to idle: mark_gap notes the point of
     /// `main` (a layer's sum) they start behind, and pump issues up to `pieces` promotion pieces there (and at most

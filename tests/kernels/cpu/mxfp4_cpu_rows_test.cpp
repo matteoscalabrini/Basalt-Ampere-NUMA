@@ -551,6 +551,66 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Verify act_q8_1=true (36B GPU block_q8_1) matches act_q8_1=false (34B CPU block_q8_0) bit-for-bit across nt=1..8.
+    if (cpu::cpu_avx2_ok()) {
+        std::mt19937 rng(0x51a81u);
+        constexpr int H = 256, FF = 128, TMAX = 8;
+        const size_t row_b = (H / 32) * 17u;
+        std::vector<uint8_t> blob((size_t) 2 * FF * row_b);
+        for (auto& b : blob) b = (uint8_t) (rng() & 0xffu);
+        for (int r = 0; r < 2 * FF; ++r)
+            for (int g = 0; g < H / 32; ++g)
+                blob[(size_t) r * row_b + (size_t) g * 17u] = (uint8_t) (120 + (rng() % 8));
+        struct Q81Test { uint16_t d; uint16_t s; int8_t qs[32]; };
+        static_assert(sizeof(Q81Test) == 36);
+        std::vector<std::vector<block_q8_0>> q80(TMAX, std::vector<block_q8_0>(H / 32));
+        std::vector<std::vector<Q81Test>> q81(TMAX, std::vector<Q81Test>(H / 32));
+        const void* a0[TMAX];
+        const void* a1[TMAX];
+        for (int t = 0; t < TMAX; ++t) {
+            for (int b = 0; b < H / 32; ++b) {
+                q80[t][b].d = (uint16_t) (0x3800u + (rng() % 0x0600u));
+                q81[t][b].d = q80[t][b].d;
+                q81[t][b].s = (uint16_t) (rng() & 0xffffu);   // arbitrary sum field must not affect result
+                for (int j = 0; j < 32; ++j) {
+                    const int8_t v = (int8_t) ((int) (rng() % 255) - 127);
+                    q80[t][b].qs[j] = v;
+                    q81[t][b].qs[j] = v;
+                }
+            }
+            a0[t] = q80[t].data();
+            a1[t] = q81[t].data();
+        }
+        const cpu::SwiGlu glu{7.0f, 0.0f, 0.0f, false};
+        int q81_diff = 0;
+        for (int nt : {1, 2, 3, 5, 8}) {
+            std::vector<std::vector<float>> o0(nt, std::vector<float>(FF, 0.f)), o1(nt, std::vector<float>(FF, 0.f));
+            float *p0[TMAX], *p1[TMAX];
+            for (int t = 0; t < nt; ++t) { p0[t] = o0[t].data(); p1[t] = o1[t].data(); }
+            cpu::mxfp4_256_gu_rows(blob.data(), row_b, (size_t) FF * row_b, H, glu, a0, nt, p0, 0, FF, false);
+            cpu::mxfp4_256_gu_rows(blob.data(), row_b, (size_t) FF * row_b, H, glu, a1, nt, p1, 0, FF, true);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < FF; ++r)
+                    if (std::memcmp(&o0[t][r], &o1[t][r], 4) != 0) ++q81_diff;
+            cpu::mxfp4_256_gu_rows_fast(blob.data(), row_b, (size_t) FF * row_b, H, glu, a0, nt, p0, 0, FF, false);
+            cpu::mxfp4_256_gu_rows_fast(blob.data(), row_b, (size_t) FF * row_b, H, glu, a1, nt, p1, 0, FF, true);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < FF; ++r)
+                    if (std::memcmp(&o0[t][r], &o1[t][r], 4) != 0) ++q81_diff;
+            cpu::mxfp4_256_down_rows(blob.data(), row_b, H, a0, nt, p0, 0, FF, false);
+            cpu::mxfp4_256_down_rows(blob.data(), row_b, H, a1, nt, p1, 0, FF, true);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < FF; ++r)
+                    if (std::memcmp(&o0[t][r], &o1[t][r], 4) != 0) ++q81_diff;
+            cpu::mxfp4_256_down_rows_fast(blob.data(), row_b, H, a0, nt, p0, 0, FF, false);
+            cpu::mxfp4_256_down_rows_fast(blob.data(), row_b, H, a1, nt, p1, 0, FF, true);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < FF; ++r)
+                    if (std::memcmp(&o0[t][r], &o1[t][r], 4) != 0) ++q81_diff;
+        }
+        std::printf("  act_q8_1_avx2 (%dx%d): bit_diff=%d\n", FF, H, q81_diff);
+        if (q81_diff != 0) ++bad;
+    }
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;

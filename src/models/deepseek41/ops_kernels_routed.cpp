@@ -211,7 +211,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         prof.sum_max_peer_card += (uint64_t) mxp;
     }
     if (cpu) {
-        tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
+        tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_, /*reading=*/false, host_q8_push_);
         join.tier = tier_.get();
     }
     if (do_prof) { prof.us_lookup_raise += Ds41Timing::since_us(tp0); tp0 = Ds41Timing::Clock::now(); }
@@ -443,7 +443,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (cpu) join.now();
     if (reading) {
         if (!tier_->await_reads(err)) return false;
-        tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_, /*reading=*/true);
+        tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_, /*reading=*/true, host_q8_push_);
         join.tier = tier_.get();
         join.now();
     }
@@ -636,7 +636,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
-        tier_->start_cpu(tl, h_x_, lk, h_rows_);
+        tier_->start_cpu(tl, h_x_, lk, h_rows_, /*reading=*/false, host_q8_push_);
         join.tier = tier_.get();
     }
 
@@ -847,7 +847,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (cpu) join.now();
     if (reading) {
         if (!tier_->await_reads(err)) return false;
-        tier_->start_cpu(tl, h_x_, lk, h_rows_, /*reading=*/true);
+        tier_->start_cpu(tl, h_x_, lk, h_rows_, /*reading=*/true, host_q8_push_);
         join.tier = tier_.get();
         join.now();
     }

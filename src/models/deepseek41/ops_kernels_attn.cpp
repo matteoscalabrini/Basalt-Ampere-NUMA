@@ -1,6 +1,10 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "models/deepseek41/tp_attn.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+#include <cstdlib>
 
 namespace basalt::models::deepseek41 {
 
@@ -368,6 +372,7 @@ bool KernelOps::ensure_tier(std::string& err) {
         tier_ = shared.tier;
         n_peer_q8_dst_ = sc_->n_peer_q8_dst;
         for (int i = 0; i < n_peer_q8_dst_; ++i) peer_q8_dst_[i] = sc_->peer_q8_dst[i];
+        host_q8_push_ = sc_->host_q8_push;
         return true;
     }
     core::PeerExperts::set_capacity((int64_t) routed);   // a batch window's entries on a second card
@@ -401,6 +406,36 @@ bool KernelOps::ensure_tier(std::string& err) {
     }
     n_peer_q8_dst_ = sc_->n_peer_q8_dst;
     for (int i = 0; i < n_peer_q8_dst_; ++i) peer_q8_dst_[i] = sc_->peer_q8_dst[i];
+    // Enable fused GPU->host Q8_1 push (skipping FP32 D2H and CPU native_quant_act) when every layer is uniform
+    // MXFP4 with Q8_0 CPU activations, AVX2 MXFP4 kernels fit, and every peer consumes P2P-pushed Q8_1 (never FP32 h_x_).
+    static const bool allow_host_q8 = [] {
+        const char* e = std::getenv("BASALT_DS41_HOST_Q8_PUSH");
+        return !e || e[0] != '0';
+    }();
+    bool can_host_q8 = allow_host_q8 && ex_xq_ != nullptr && d_x_host_ != nullptr && (g_.n_embd % 128) == 0 &&
+                       kernels::cpu::cpu_avx2_ok() && kernels::cpu::mxfp4_256_fits(g_.n_embd, g_.n_ff_exp) &&
+                       !m_.pack().experts.empty();
+    for (int l = 0; can_host_q8 && l < g_.n_layers; ++l) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        const int tl = l - tier_lo_;
+        if (el.has_per_expert() || el.gu_type != GGML_TYPE_MXFP4 || el.d_type != GGML_TYPE_MXFP4) {
+            can_host_q8 = false;
+        } else if (tl >= 0 && tl < m_.tier_layers(card_) && t->fmt(tl).gu_act != GGML_TYPE_Q8_0) {
+            can_host_q8 = false;
+        }
+    }
+    for (size_t c = 0; can_host_q8 && c < peers.size(); ++c) {
+        const auto& peer = peers[c];
+        if (!peer) continue;
+        int major = 0;
+        const bool ok_cc = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, peer->device()) == cudaSuccess;
+        if (!peer->p2p_pushed_q8() || !ok_cc || major >= 12) can_host_q8 = false;
+    }
+    sc_->host_q8_push = can_host_q8;
+    host_q8_push_ = can_host_q8;
+    if (host_q8_push_) {
+        basalt::log::info("basalt deepseek41", "host Q8_1 push: on (fused quantize+P2P+D2H, zero-quant CPU MXFP4)");
+    }
     tier_ = t;
     shared.tier = std::move(t);
     return true;
@@ -408,12 +443,27 @@ bool KernelOps::ensure_tier(std::string& err) {
 
 // Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
 void KernelOps::stage_rows(int T, const float* x, void* stream) {
-    copy_rows(x, d_x_host_, T * g_.n_embd, stream);
-    if (ex_xq_) {
-        kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
-        if (n_peer_q8_dst_ > 0) {
-            const int q8_words = T * ((g_.n_embd / 32) * 9);
-            kernels::push_words_p2p(ex_xq_, peer_q8_dst_, n_peer_q8_dst_, q8_words, stream);
+    static const bool fused_q8_push = [] {
+        const char* e = std::getenv("BASALT_DS41_FUSED_Q8_PUSH");
+        return !e || e[0] != '0';
+    }();
+    if (ex_xq_ && host_q8_push_) {
+        void* dsts[PeerArms::kMax + 1];
+        for (int i = 0; i < n_peer_q8_dst_; ++i) dsts[i] = peer_q8_dst_[i];
+        dsts[n_peer_q8_dst_] = d_x_host_;
+        kernels::quantize_q8_1_push_p2p(x, T, g_.n_embd, ex_xq_, dsts, n_peer_q8_dst_ + 1, stream);
+    } else {
+        copy_rows(x, d_x_host_, T * g_.n_embd, stream);
+        if (ex_xq_) {
+            if (fused_q8_push && n_peer_q8_dst_ > 0) {
+                kernels::quantize_q8_1_push_p2p(x, T, g_.n_embd, ex_xq_, peer_q8_dst_, n_peer_q8_dst_, stream);
+            } else {
+                kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
+                if (n_peer_q8_dst_ > 0) {
+                    const int q8_words = T * ((g_.n_embd / 32) * 9);
+                    kernels::push_words_p2p(ex_xq_, peer_q8_dst_, n_peer_q8_dst_, q8_words, stream);
+                }
+            }
         }
     }
     if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);

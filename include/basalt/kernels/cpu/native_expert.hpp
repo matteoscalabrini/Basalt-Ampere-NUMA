@@ -88,7 +88,7 @@ constexpr bool native_scales_supported(int gu, int up, int down) noexcept {
 /// NVFP4: gate and up times s_gate and s_up first).  EXL3: the 128-row blocks that start in [r0, r1), here and in
 /// native_down_rows.
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
-                    int r0, int r1);
+                    int r0, int r1, bool act_q8_1 = false);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1) (NVFP4: times s_down).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
