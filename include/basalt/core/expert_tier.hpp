@@ -442,7 +442,7 @@ public:
     void fill_numa_job_slot(int layer, int32_t slot, kernels::cpu::ExpertJobMulti& job, bool allow_dirty = true);
 
     /// The VRAM slots open now, every layer's.
-    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t slots() const { return live_base() + ext_slots(); }
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -574,7 +574,7 @@ private:
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
-    uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
+    uint64_t slot_total() const { return (uint64_t) (base_slots() + ext_slots()); }   ///< slot numbers in use
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
@@ -642,12 +642,23 @@ private:
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
-    int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    int64_t ext_per_layer_ = 0;             ///< floor slots per layer in `ext_`
+    std::vector<int64_t> ext_lo_;           ///< [layer] first ext slot offset; [n_layers] total ext slots (empty when closed)
+    int64_t ext_n(int layer) const {
+        return ext_lo_.empty() ? ext_per_layer_ : (ext_lo_[(size_t) layer + 1] - ext_lo_[(size_t) layer]);
+    }
+    int64_t ext_off(int layer) const {
+        return ext_lo_.empty() ? (int64_t) layer * ext_per_layer_ : ext_lo_[(size_t) layer];
+    }
+    int64_t ext_slots() const {
+        return ext_lo_.empty() ? (int64_t) n_layers_ * ext_per_layer_ : ext_lo_.back();
+    }
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
     std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
+    int64_t ext_total_plan_ = 0;            ///< planned total ext slots across all layers (allows fractional slots/layer)
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)

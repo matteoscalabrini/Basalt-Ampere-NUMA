@@ -87,14 +87,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             }
             if (!peers_[c]->open_slots(sizes, err)) return false;
             // scratch slots for the misses the card fetches over its own link, in what its homes leave above its reserve
-            const uint64_t prefill_keep = c < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[c]) : 0;
-            const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep, room = peers_[c]->room();
-            const uint64_t slot = (max_blob + 255) / 256 * 256;
-            const int n = room > keep ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
-            std::string se;
-            if (n > 0 && !peers_[c]->open_scratch(n, max_blob, se))
-                basalt::log::warn(s_.area.c_str(), "second card GPU %d fetches no misses over its link: %s",
-                                  peers_[c]->device(), se.c_str());
+            if (platform::decode_bus_mode() != platform::DecodeBusMode::CpuOnly) {
+                const uint64_t prefill_keep = c < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[c]) : 0;
+                const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep, room = peers_[c]->room();
+                const uint64_t slot = (max_blob + 255) / 256 * 256;
+                const int n = room > keep ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
+                std::string se;
+                if (n > 0 && !peers_[c]->open_scratch(n, max_blob, se))
+                    basalt::log::warn(s_.area.c_str(), "second card GPU %d fetches no misses over its link: %s",
+                                      peers_[c]->device(), se.c_str());
+            }
         }
     }
     std::vector<int64_t> held_count((size_t) n_layers_, 0);
@@ -420,6 +422,7 @@ void ExpertTier::fill_numa_job_slot(int layer, int32_t slot, kernels::cpu::Exper
 // Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
+    if (platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly) return;
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
@@ -811,7 +814,7 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     if (!base_ready()) return;
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
     for (int l = 0; l < n_layers_; ++l) {
-        const int64_t n = base_shares ? base_n(l) : n_each;
+        const int64_t n = base_shares ? base_n(l) : (ext_lo_.empty() ? n_each : ext_n(l));
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
