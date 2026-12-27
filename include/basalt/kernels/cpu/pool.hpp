@@ -368,6 +368,7 @@ private:
     static constexpr int kMaxNuma = 8;
     int numa_G_ = 0;
     int numa_host_group_ = -1;
+    int numa_host_cpu_ = -1;
     int numa_node_id_[kMaxNuma] = {};
     int numa_first_cpu_[kMaxNuma] = {};
     int numa_gsize_arr_[kMaxNuma] = {};

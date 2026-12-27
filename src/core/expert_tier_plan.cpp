@@ -603,7 +603,7 @@ bool ExpertTier::plan_ext(std::string& err) {
             return (e && e[0]) ? std::atoll(e) : -1;
         }();
         if (env_mib >= 128) return (uint64_t) env_mib << 20;
-        const uint64_t want = post_start ? (448ull << 20) : (512ull << 20);
+        const uint64_t want = post_start ? (448ull << 20) : (768ull << 20);
         return std::min<uint64_t>(modules_, want);
     };
     const auto uniform_blob_bytes = [&]() -> uint64_t {
@@ -713,7 +713,7 @@ void ExpertTier::grow_start() {
             return (e && e[0]) ? std::atoll(e) : -1;
         }();
         const uint64_t want_keep = env_mib >= 128 ? ((uint64_t) env_mib << 20)
-                                                  : (token_ > 0 ? (448ull << 20) : (512ull << 20));
+                                                  : (token_ > 0 ? (448ull << 20) : (768ull << 20));
         const uint64_t keep_room = std::min<uint64_t>(modules_, want_keep);
         int64_t tot = ext_total_plan_;
         uint64_t free_b = 0, total_b = 0;

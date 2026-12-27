@@ -212,7 +212,10 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
                 for (int g = 0; g < G; ++g) max_take = (std::max)(max_take, take[(size_t) g]);
                 const char* ha_env = std::getenv("BASALT_NUMA_HOST_ASSIST");
                 const bool ha_ok = !(ha_env && ha_env[0] == '0');
-                if (ha_ok && host_grp >= 0 && take[(size_t) host_grp] < max_take) numa_host_group_ = host_grp;
+                if (ha_ok && host_grp >= 0 && take[(size_t) host_grp] < max_take) {
+                    numa_host_group_ = host_grp;
+                    numa_host_cpu_ = reserve_cpu;
+                }
                 numa_pinned = true;
                 if (numa_host_group_ >= 0) {
                     basalt::log::info("basalt",
@@ -602,6 +605,18 @@ void ExpertPool::prefetch_numa_down_until_ready(int e, int target, const uint8_t
 
 void ExpertPool::drain_numa(int id, uint32_t epoch) {
     if (id >= n_ || (id < 0 && !numa_host_assist_) || epoch_.load(std::memory_order_acquire) != epoch) return;
+    if (id < 0 && numa_host_cpu_ >= 0) {
+        static const bool pin_host = [] {
+            const char* e = std::getenv("BASALT_NUMA_PIN_HOST");
+            return !e || e[0] != '0';
+        }();
+        if (pin_host) {
+            thread_local int pinned_cpu = -1;
+            if (pinned_cpu != numa_host_cpu_) {
+                if (basalt::platform::pin_current_thread_to_cpu(numa_host_cpu_)) pinned_cpu = numa_host_cpu_;
+            }
+        }
+    }
     const NativeFmt& f = *nfmt_;
     const int G = numa_G_;
     const int g = (id >= 0) ? numa_group_[(size_t) id] : numa_host_group_;
