@@ -561,9 +561,10 @@ int main(int argc, char** argv) {
         for (int r = 0; r < 2 * FF; ++r)
             for (int g = 0; g < H / 32; ++g)
                 blob[(size_t) r * row_b + (size_t) g * 17u] = (uint8_t) (120 + (rng() % 8));
+        struct Q80Test { uint16_t d; int8_t qs[32]; };
         struct Q81Test { uint16_t d; uint16_t s; int8_t qs[32]; };
-        static_assert(sizeof(Q81Test) == 36);
-        std::vector<std::vector<block_q8_0>> q80(TMAX, std::vector<block_q8_0>(H / 32));
+        static_assert(sizeof(Q80Test) == 34 && sizeof(Q81Test) == 36);
+        std::vector<std::vector<Q80Test>> q80(TMAX, std::vector<Q80Test>(H / 32));
         std::vector<std::vector<Q81Test>> q81(TMAX, std::vector<Q81Test>(H / 32));
         const void* a0[TMAX];
         const void* a1[TMAX];
