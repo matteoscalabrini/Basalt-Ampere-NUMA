@@ -503,15 +503,15 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     }();
     static const int env_numa_max_t = [] {
         const char* e = std::getenv("BASALT_PREFILL_NUMA_MAX_T");
-        return (e && *e) ? std::max(0, std::atoi(e)) : 2048;
+        return (e && *e) ? std::max(0, std::atoi(e)) : 4096;
     }();
     static const int env_numa_max_rows = [] {
         const char* e = std::getenv("BASALT_PREFILL_NUMA_MAX_ROWS");
-        return (e && *e) ? std::clamp(std::atoi(e), 1, 64) : 24;
+        return (e && *e) ? std::clamp(std::atoi(e), 1, 64) : 32;
     }();
     static const int env_numa_share_pct = [] {
         const char* e = std::getenv("BASALT_PREFILL_NUMA_SHARE_PCT");
-        return (e && *e) ? std::clamp(std::atoi(e), 0, 50) : 25;
+        return (e && *e) ? std::clamp(std::atoi(e), 0, 65) : 40;
     }();
     const ExpertLayer& el_cpu = m_.pack().experts[(size_t) il];
     const bool numa_cpu = env_numa_cpu && env_numa_share_pct > 0 && T <= env_numa_max_t &&
@@ -532,7 +532,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
             const int rows = (int) cpu.pair.size();
             if (numa_cpu) {
                 if (cpu_exp >= max_cpu_exp || rows + c > host.share_rows ||
-                    (int) cpu.jobs.size() + jobs_needed > kernels::cpu::ExpertPool::kMaxSplitMulti)
+                    (int) cpu.jobs.size() + jobs_needed > 2 * kernels::cpu::ExpertPool::kMaxSplitMulti)
                     break;
             } else {
                 if (rows + c > pinned - (int) cpu.jobs.size() - 1 || rows + c > host.share_rows) break;

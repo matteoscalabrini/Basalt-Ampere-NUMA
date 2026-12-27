@@ -47,7 +47,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
-            if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
+            auto pre_lend_min_cap = [](int plan_t, bool beside) {
+                int want = prefillp::kMaxChunk;
+                while (want / 2 >= plan_t && want / 2 >= prefillp::kMinChunk) want /= 2;
+                const int ceil_cap = beside ? prefillp::kShortChunk : prefillp::kHomeChunk;
+                return std::min(want, ceil_cap);
+            };
+            const int want_min = pre_lend_min_cap(plan_tokens, short_prompt_);
+            if (!prefill_ && !make_prefill_fit(plan_tokens, err, want_min)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
                 if (r.n_tokens < step_tail) {
@@ -232,7 +239,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
     open_prompt_path(n_rows);
     if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
-    if (!prefill_ && !make_prefill_fit(n_rows, err)) {
+    int emb_want = prefillp::kMaxChunk;
+    while (emb_want / 2 >= n_rows && emb_want / 2 >= prefillp::kMinChunk) emb_want /= 2;
+    const int emb_min = std::min(emb_want, short_prompt_ ? prefillp::kShortChunk : prefillp::kHomeChunk);
+    if (!prefill_ && !make_prefill_fit(n_rows, err, emb_min)) {
         err.clear();
         short_prompt_ = false;
         lend_tiers(prefill_lend_bytes(n_rows));
@@ -265,7 +275,7 @@ model::Result Session::kv_back(int64_t positions) {
 // which it gives back before the next prompt allocates them again.
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
-bool Session::make_prefill_fit(int tokens, std::string& err) {
+bool Session::make_prefill_fit(int tokens, std::string& err, int min_cap) {
     // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
     void*& holder = m_.short_prompt_holder();
     if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
@@ -292,16 +302,17 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    const int eff_min = std::max(prefillp::kMinChunk, min_cap);
+    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::kMaxChunk, eff_min);
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
-        fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::kMaxChunk, eff_min);
     }
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+    for (int cap = fit.chunk; cap >= eff_min; cap /= 2) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
