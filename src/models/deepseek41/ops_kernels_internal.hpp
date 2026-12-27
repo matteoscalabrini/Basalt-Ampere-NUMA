@@ -369,6 +369,7 @@ private:
     void* peer_q8_dst_[PeerArms::kMax] = {};
     int n_peer_q8_dst_ = 0;
     bool host_q8_push_ = false;
+    std::vector<int16_t> dedup_slot_;               // [n_expert] -1 or index in uniq for O(1) window dedup
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token

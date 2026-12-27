@@ -108,19 +108,40 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     await_ids(st, T * K);
     if (do_prof) { prof.us_await_ids += Ds41Timing::since_us(tp0); tp0 = Ds41Timing::Clock::now(); }
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
+    if ((int) dedup_slot_.size() < g_.n_expert) dedup_slot_.assign((size_t) g_.n_expert, (int16_t) -1);
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
     int uidx[kLookupK];   // [t * K + k] -> index in uniq
     int start[core::ExpertTier::kMaxK + 1] = {}, tok[kLookupK], row[kLookupK];
-    for (int t = 0; t < T; ++t)
-        for (int k = 0; k < K; ++k) {
-            const int32_t e = h_ids_[t * K + k];
-            int u = 0;
+    const int n_pairs = T * K;
+    int dropped_u = -1;
+    for (int r = 0; r < n_pairs; ++r) {
+        const int32_t e = h_ids_[r];
+        int u = 0;
+        if (e >= 0 && e < g_.n_expert) {
+            int16_t& slot = dedup_slot_[(size_t) e];
+            if (slot < 0) {
+                slot = (int16_t) nu;
+                uniq[nu++] = e;
+            }
+            u = (int) slot;
+            ++start[u + 1];
+        } else if (e == -1) {   // --route-tail-skip dropped it: no rows (a token may drop several)
+            if (dropped_u < 0) {
+                dropped_u = nu;
+                uniq[nu++] = -1;
+            }
+            u = dropped_u;
+        } else {
             while (u < nu && uniq[u] != e) ++u;
             if (u == nu) uniq[nu++] = e;
-            uidx[t * K + k] = u;
-            if (e != -1) ++start[u + 1];   // --route-tail-skip dropped it: no rows (a token may drop several)
+            ++start[u + 1];
         }
+        uidx[r] = u;
+    }
+    for (int u = 0; u < nu; ++u) {
+        if (uniq[u] >= 0 && uniq[u] < g_.n_expert) dedup_slot_[(size_t) uniq[u]] = (int16_t) -1;
+    }
     for (int u = 0; u < nu; ++u) start[u + 1] += start[u];
     {
         int fill[core::ExpertTier::kMaxK];
@@ -154,29 +175,40 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         }
         if (split_peers) {
             int8_t ucard[core::ExpertTier::kMaxK];
+            uint8_t ukind[core::ExpertTier::kMaxK];
+            uint32_t peer_has_mask = 0;
             const int fetch_pc = tier_->peer_card_index(tl);
             for (int u = 0; u < nu; ++u) {
-                ucard[u] = !lk.peer[u]     ? (int8_t) -1
-                           : lk.fetched[u] ? (int8_t) fetch_pc
-                                           : (int8_t) tier_->home_card(tl, uniq[u]);
+                if (!lk.peer[u]) {
+                    ucard[u] = (int8_t) -1;
+                    ukind[u] = 0;
+                } else {
+                    const int8_t c = lk.fetched[u] ? (int8_t) fetch_pc : (int8_t) tier_->home_card(tl, uniq[u]);
+                    ucard[u] = c;
+                    ukind[u] = lk.fetched[u] ? (uint8_t) 3 : (uint8_t) 2;
+                    if (c >= 0 && c < n_peers) peer_has_mask |= (1u << c);
+                }
+            }
+            int32_t pkind[PeerArms::kMax][kLookupK];
+            if (peer_has_mask != 0u) {
+                for (int c = 0; c < n_peers; ++c) {
+                    if ((peer_has_mask & (1u << c)) != 0u) std::memset(pkind[c], 0, (size_t) n_pairs * sizeof(int32_t));
+                }
+                for (int r = 0; r < n_pairs; ++r) {
+                    const int u = uidx[r];
+                    const int8_t c = ucard[u];
+                    if (c >= 0 && c < n_peers) pkind[c][r] = (int32_t) ukind[u];
+                }
             }
             for (int c = 0; c < n_peers; ++c) {
-                int32_t kind[kLookupK] = {};
-                bool any = false;
-                for (int r = 0; r < T * K; ++r) {
-                    const int u = uidx[r];
-                    if (ucard[u] == (int8_t) c) {
-                        kind[r] = lk.fetched[u] ? 3 : 2;
-                        any = true;
-                    }
-                }
+                const bool any = (peer_has_mask & (1u << c)) != 0u;
                 const uint32_t sig = all_p2p_signal ? peer_seq : 0u;
                 if (sig != 0u) peer_mask |= (1u << c);
-                if (!active_peers[c]->raise(tl, any ? h_ids_ : nullptr, any ? kind : nullptr, err, sig)) return false;
+                if (!active_peers[c]->raise(tl, any ? h_ids_ : nullptr, any ? pkind[c] : nullptr, err, sig)) return false;
             }
         } else {
-            int32_t kind[kLookupK] = {};
-            for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
+            int32_t kind[kLookupK];
+            for (int r = 0; r < n_pairs; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
             const int pc = tier_->peer_card_index(tl);
             const uint32_t sig = (all_p2p_signal && pc >= 0 && pc < PeerArms::kMax) ? peer_seq : 0u;
             if (sig != 0u) peer_mask |= (1u << pc);
