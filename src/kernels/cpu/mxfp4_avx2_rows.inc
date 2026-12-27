@@ -385,7 +385,9 @@ struct alignas(32) TokBufFast {
 // Per-token (d, bias) cache for gu_rows_fast within a single layer (prep_tag even & non-zero):
 // avoids repeating h2f + vpmaddubsw + vpmaddwd + horizontal reductions when multiple experts
 // in the same layer consume overlapping subsets of the window's T <= 32 activations.
-constexpr int kTokPrepCacheMax = 32;
+constexpr int kTokPrepCacheMax = 64;
+constexpr int kWidePanels = 4;
+constexpr int kWideMaxT = kWidePanels * kMaxT;  // 32 tokens per single weight stream
 struct TokPrepCache {
     uint64_t tag = 0;
     int nb = 0;
@@ -396,9 +398,21 @@ struct TokPrepCache {
     float bias[kTokPrepCacheMax][kMaxBlks];
 };
 
+TokBufFast* tok_buf_fast_panel(int p) {
+    alignas(32) static thread_local TokBufFast bufs[kWidePanels];
+    return &bufs[p];
+}
+
 TokBufFast* tok_buf_fast() {
-    alignas(32) static thread_local TokBufFast buf;
-    return &buf;
+    return tok_buf_fast_panel(0);
+}
+
+inline bool fast_wide_t_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_MXFP4_WIDE_T");
+        return !e || e[0] != '0';
+    }();
+    return on;
 }
 
 TokPrepCache* tok_prep_cache() {
@@ -739,6 +753,148 @@ inline void fast_dot_rows(const block_mxfp4* const* w, int nb, const TokBufFast*
     }
 }
 
+// Wide-nt L1D weight-reuse tile: processes R<=4 rows across np<=4 panels of up to 8 tokens while
+// those R rows of raw MXFP4 blocks (<= 4 * 160 * 17 = 10.9 KiB) stay resident in L1D after panel 0
+// streams them from DRAM. Avoids 2-4x DRAM/L2 weight re-reads and reuses the tuned 1-tok/2-row/8-tok
+// fast_dot_rows kernels with zero wu_tile stack stores and bitwise-identical per-token FMA order.
+template <int R>
+inline void fast_dot_rows_wide(const block_mxfp4* const* w, int nb, int nt, const TokBufFast* const* panels,
+                               float (*res)[kWideMaxT], int pf_mode, int ahead) {
+    const int np = (nt + kMaxT - 1) / kMaxT;
+    float tmp[R][kMaxT];
+    for (int p = 0; p < np; ++p) {
+        const int t0 = p * kMaxT;
+        const int kp = (nt - t0 < kMaxT) ? (nt - t0) : kMaxT;
+        const int pm = (p == 0) ? pf_mode : 0;
+        const int ah = (p == 0) ? ahead : 0;
+        switch (kp) {
+            case 1: fast_dot_rows<R, 1>(w, nb, panels[p], tmp, pm, ah); break;
+            case 2: fast_dot_rows<R, 2>(w, nb, panels[p], tmp, pm, ah); break;
+            case 3: fast_dot_rows<R, 3>(w, nb, panels[p], tmp, pm, ah); break;
+            case 4: fast_dot_rows<R, 4>(w, nb, panels[p], tmp, pm, ah); break;
+            case 5: fast_dot_rows<R, 5>(w, nb, panels[p], tmp, pm, ah); break;
+            case 6: fast_dot_rows<R, 6>(w, nb, panels[p], tmp, pm, ah); break;
+            case 7: fast_dot_rows<R, 7>(w, nb, panels[p], tmp, pm, ah); break;
+            default: fast_dot_rows<R, 8>(w, nb, panels[p], tmp, pm, ah); break;
+        }
+        for (int k = 0; k < R; ++k)
+            for (int t = 0; t < kp; ++t) res[k][t0 + t] = tmp[k][t];
+    }
+}
+
+inline void prep_panel_dyn(int kp, const void* const* act, int nb, TokBufFast* tb, uint64_t prep_tag, bool act_q8_1) {
+    auto go = [&](auto tag_type) {
+        using BlkT = decltype(tag_type);
+        const BlkT* y[kMaxT];
+        for (int t = 0; t < kp; ++t) y[t] = (const BlkT*) act[t];
+        switch (kp) {
+            case 1: prep_tokens_fast<1>(y, nb, tb, prep_tag, act_q8_1); break;
+            case 2: prep_tokens_fast<2>(y, nb, tb, prep_tag, act_q8_1); break;
+            case 3: prep_tokens_fast<3>(y, nb, tb, prep_tag, act_q8_1); break;
+            case 4: prep_tokens_fast<4>(y, nb, tb, prep_tag, act_q8_1); break;
+            case 5: prep_tokens_fast<5>(y, nb, tb, prep_tag, act_q8_1); break;
+            case 6: prep_tokens_fast<6>(y, nb, tb, prep_tag, act_q8_1); break;
+            case 7: prep_tokens_fast<7>(y, nb, tb, prep_tag, act_q8_1); break;
+            default: prep_tokens_fast<8>(y, nb, tb, prep_tag, act_q8_1); break;
+        }
+    };
+    if (act_q8_1) go(CpuQ81Blk{});
+    else go(block_q8_0{});
+}
+
+void gu_rows_fast_wide(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+                       const void* const* act, int nt, float* const* ff, int r0, int r1, bool act_q8_1,
+                       uint64_t prep_tag) {
+    const int nb = n / QK_MXFP4;
+    const int np = (nt + kMaxT - 1) / kMaxT;
+    const TokBufFast* panels[kWidePanels];
+    for (int p = 0; p < np; ++p) {
+        const int t0 = p * kMaxT;
+        const int kp = (nt - t0 < kMaxT) ? (nt - t0) : kMaxT;
+        TokBufFast* tb = tok_buf_fast_panel(p);
+        prep_panel_dyn(kp, act + t0, nb, tb, prep_tag, act_q8_1);
+        panels[p] = tb;
+    }
+    const int pf_mode = fast_pf_mode();
+    const int ahead = fast_pf_ahead();
+    int r = r0;
+    float res4[4][kWideMaxT];
+    for (; r + 2 <= r1; r += 2) {
+        const block_mxfp4* w4[4] = {
+            (const block_mxfp4*) (blob + (size_t) r * gu_row),
+            (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row),
+            (const block_mxfp4*) (blob + (size_t) (r + 1) * gu_row),
+            (const block_mxfp4*) (blob + up_off + (size_t) (r + 1) * gu_row),
+        };
+        fast_dot_rows_wide<4>(w4, nb, nt, panels, res4, pf_mode, ahead);
+        for (int t = 0; t < nt; ++t) {
+            ff[t][r] = swiglu(glu, res4[0][t], res4[1][t]);
+            ff[t][r + 1] = swiglu(glu, res4[2][t], res4[3][t]);
+        }
+    }
+    if (r < r1) {
+        float res2[2][kWideMaxT];
+        const block_mxfp4* w2[2] = {
+            (const block_mxfp4*) (blob + (size_t) r * gu_row),
+            (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row),
+        };
+        fast_dot_rows_wide<2>(w2, nb, nt, panels, res2, pf_mode, ahead);
+        for (int t = 0; t < nt; ++t) ff[t][r] = swiglu(glu, res2[0][t], res2[1][t]);
+    }
+}
+
+void down_rows_fast_wide(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, int nt,
+                         float* const* out, int r0, int r1, bool act_q8_1, uint64_t prep_tag) {
+    const int nb = n / QK_MXFP4;
+    const int np = (nt + kMaxT - 1) / kMaxT;
+    const TokBufFast* panels[kWidePanels];
+    for (int p = 0; p < np; ++p) {
+        const int t0 = p * kMaxT;
+        const int kp = (nt - t0 < kMaxT) ? (nt - t0) : kMaxT;
+        TokBufFast* tb = tok_buf_fast_panel(p);
+        prep_panel_dyn(kp, act + t0, nb, tb, prep_tag, act_q8_1);
+        panels[p] = tb;
+    }
+    const int pf_mode = fast_pf_mode();
+    const int ahead = fast_pf_ahead();
+    int r = r0;
+    float res4[4][kWideMaxT];
+    for (; r + 4 <= r1; r += 4) {
+        const block_mxfp4* w4[4] = {
+            (const block_mxfp4*) (w0 + (size_t) r * row_bytes),
+            (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes),
+            (const block_mxfp4*) (w0 + (size_t) (r + 2) * row_bytes),
+            (const block_mxfp4*) (w0 + (size_t) (r + 3) * row_bytes),
+        };
+        fast_dot_rows_wide<4>(w4, nb, nt, panels, res4, pf_mode, ahead);
+        for (int t = 0; t < nt; ++t) {
+            out[t][r] = res4[0][t];
+            out[t][r + 1] = res4[1][t];
+            out[t][r + 2] = res4[2][t];
+            out[t][r + 3] = res4[3][t];
+        }
+    }
+    if (r + 2 <= r1) {
+        float res2[2][kWideMaxT];
+        const block_mxfp4* w2[2] = {
+            (const block_mxfp4*) (w0 + (size_t) r * row_bytes),
+            (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes),
+        };
+        fast_dot_rows_wide<2>(w2, nb, nt, panels, res2, pf_mode, ahead);
+        for (int t = 0; t < nt; ++t) {
+            out[t][r] = res2[0][t];
+            out[t][r + 1] = res2[1][t];
+        }
+        r += 2;
+    }
+    if (r < r1) {
+        float res1[1][kWideMaxT];
+        const block_mxfp4* w1[1] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes)};
+        fast_dot_rows_wide<1>(w1, nb, nt, panels, res1, pf_mode, ahead);
+        for (int t = 0; t < nt; ++t) out[t][r] = res1[0][t];
+    }
+}
+
 template <int NT>
 void gu_rows_fast(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu, const void* const* act,
                   float* const* ff, int r0, int r1, bool act_q8_1, uint64_t prep_tag) {
@@ -882,6 +1038,28 @@ void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows_fast)(const uint8_t* blob, size_t gu_
                                                  const SwiGlu& glu, const void* const* act, int nt, float* const* ff,
                                                  int r0, int r1, bool act_q8_1, uint64_t prep_tag) {
     if (nt <= 0 || r0 >= r1) return;
+    if (nt > kMaxT && fast_wide_t_enabled()) {
+        for (int t0 = 0; t0 < nt; t0 += kWideMaxT) {
+            const int k = nt - t0 < kWideMaxT ? nt - t0 : kWideMaxT;
+            if (k > kMaxT) {
+                gu_rows_fast_wide(blob, gu_row, up_off, n, glu, act + t0, k, ff + t0, r0, r1, act_q8_1, prep_tag);
+            } else {
+                const void* const* a = act + t0;
+                float* const* o = ff + t0;
+                switch (k) {
+                    case 1: gu_rows_fast<1>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 2: gu_rows_fast<2>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 3: gu_rows_fast<3>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 4: gu_rows_fast<4>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 5: gu_rows_fast<5>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 6: gu_rows_fast<6>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 7: gu_rows_fast<7>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 8: gu_rows_fast<8>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
+                }
+            }
+        }
+        return;
+    }
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;
@@ -903,6 +1081,28 @@ void BASALT_MXFP4_EXPORT(mxfp4_256_down_rows_fast)(const uint8_t* w, size_t row_
                                                    int nt, float* const* out, int r0, int r1, bool act_q8_1,
                                                    uint64_t prep_tag) {
     if (nt <= 0 || r0 >= r1) return;
+    if (nt > kMaxT && fast_wide_t_enabled()) {
+        for (int t0 = 0; t0 < nt; t0 += kWideMaxT) {
+            const int k = nt - t0 < kWideMaxT ? nt - t0 : kWideMaxT;
+            if (k > kMaxT) {
+                down_rows_fast_wide(w, row_bytes, n, act + t0, k, out + t0, r0, r1, act_q8_1, prep_tag);
+            } else {
+                const void* const* a = act + t0;
+                float* const* o = out + t0;
+                switch (k) {
+                    case 1: down_rows_fast<1>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 2: down_rows_fast<2>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 3: down_rows_fast<3>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 4: down_rows_fast<4>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 5: down_rows_fast<5>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 6: down_rows_fast<6>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 7: down_rows_fast<7>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+                    case 8: down_rows_fast<8>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
+                }
+            }
+        }
+        return;
+    }
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;

@@ -657,6 +657,72 @@ int main(int argc, char** argv) {
         std::printf("  prep_tag_cache_avx2 (L1+L2+invalidate): bit_diff=%d\n", pt_diff);
         if (pt_diff != 0) ++bad;
     }
+    // Verify wide-nt (nt = 9..32) L1D weight-reuse tiling matches 8-token chunked fast reference bit-for-bit
+    // for both Q8_0 and Q8_1 activations, gu and down, with and without prep_tag caching, across H=5120 (nb=160 > 64).
+    if (cpu::cpu_avx2_ok()) {
+        struct Q80W { uint16_t d; int8_t qs[32]; };
+        struct Q81W { uint16_t d; uint16_t s; int8_t qs[32]; };
+        constexpr int H = 5120, FF = 19, WTMAX = 32;  // FF=19 tests 4-row, 2-row, and 1-row tails!
+        const size_t row_b = (size_t) (H / 32) * 17u;
+        std::vector<uint8_t> blob((size_t) 2 * FF * row_b);
+        std::mt19937 rng(0xB17E32u);
+        for (uint8_t& b : blob) b = (uint8_t) (rng() & 0xffu);
+        for (int r = 0; r < 2 * FF; ++r)
+            for (int g = 0; g < H / 32; ++g)
+                blob[(size_t) r * row_b + (size_t) g * 17u] = (uint8_t) (118 + (rng() % 10));
+        std::vector<std::vector<Q80W>> q80(WTMAX, std::vector<Q80W>(H / 32));
+        std::vector<std::vector<Q81W>> q81(WTMAX, std::vector<Q81W>(H / 32));
+        const void* a0[WTMAX];
+        const void* a1[WTMAX];
+        for (int t = 0; t < WTMAX; ++t) {
+            for (int ib = 0; ib < H / 32; ++ib) {
+                q80[t][ib].d = (uint16_t) (0x3800u + (rng() % 0x0500u));
+                q81[t][ib].d = q80[t][ib].d;
+                q81[t][ib].s = (uint16_t) (rng() & 0xffffu);
+                for (int j = 0; j < 32; ++j) {
+                    const int8_t v = (int8_t) ((int) (rng() % 251) - 125);
+                    q80[t][ib].qs[j] = v;
+                    q81[t][ib].qs[j] = v;
+                }
+            }
+            a0[t] = q80[t].data();
+            a1[t] = q81[t].data();
+        }
+        const cpu::SwiGlu glu{7.0f, 0.0f, 0.0f, false};
+        int wide_diff = 0;
+        for (int nt : {9, 10, 12, 16, 17, 24, 32}) {
+            std::vector<std::vector<float>> ref(nt, std::vector<float>(FF, 0.f));
+            std::vector<std::vector<float>> got0(nt, std::vector<float>(FF, 0.f));
+            std::vector<std::vector<float>> got1(nt, std::vector<float>(FF, 0.f));
+            float *rp[WTMAX], *gp0[WTMAX], *gp1[WTMAX];
+            for (int t = 0; t < nt; ++t) { rp[t] = ref[t].data(); gp0[t] = got0[t].data(); gp1[t] = got1[t].data(); }
+            // Reference: call in <=8 slices (never hits wide path)
+            for (int t0 = 0; t0 < nt; t0 += 8) {
+                const int k = std::min(8, nt - t0);
+                cpu::mxfp4_256_gu_rows_fast(blob.data(), row_b, (size_t) FF * row_b, H, glu, a0 + t0, k, rp + t0, 0, FF, false, 0);
+            }
+            cpu::mxfp4_256_gu_rows_fast(blob.data(), row_b, (size_t) FF * row_b, H, glu, a0, nt, gp0, 0, FF, false, 0x4000ull + (uint64_t) nt * 2);
+            cpu::mxfp4_256_gu_rows_fast(blob.data(), row_b, (size_t) FF * row_b, H, glu, a1, nt, gp1, 0, FF, true, 0x4000ull + (uint64_t) nt * 2);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < FF; ++r) {
+                    if (std::memcmp(&ref[t][r], &got0[t][r], 4) != 0) ++wide_diff;
+                    if (std::memcmp(&ref[t][r], &got1[t][r], 4) != 0) ++wide_diff;
+                }
+            for (int t0 = 0; t0 < nt; t0 += 8) {
+                const int k = std::min(8, nt - t0);
+                cpu::mxfp4_256_down_rows_fast(blob.data(), row_b, H, a0 + t0, k, rp + t0, 0, FF, false, 0);
+            }
+            cpu::mxfp4_256_down_rows_fast(blob.data(), row_b, H, a0, nt, gp0, 0, FF, false, 0x5001ull + (uint64_t) nt * 2);
+            cpu::mxfp4_256_down_rows_fast(blob.data(), row_b, H, a1, nt, gp1, 0, FF, true, 0x5001ull + (uint64_t) nt * 2);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < FF; ++r) {
+                    if (std::memcmp(&ref[t][r], &got0[t][r], 4) != 0) ++wide_diff;
+                    if (std::memcmp(&ref[t][r], &got1[t][r], 4) != 0) ++wide_diff;
+                }
+        }
+        std::printf("  wide_nt_avx2 (nt=9..32, H=%d, FF=%d, Q8_0+Q8_1): bit_diff=%d\n", H, FF, wide_diff);
+        if (wide_diff != 0) ++bad;
+    }
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;

@@ -369,12 +369,13 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
     const size_t n_embd = (size_t) s_.n_embd;
     const size_t q81_row_bytes = (n_embd / 32u) * 36u;
     const auto* x_q81 = reinterpret_cast<const uint8_t*>(x);
+    const int job_max_t = (numa_G_ > 0 && pool_) ? pool_->numa_job_max_t(f) : kernels::cpu::MAXT;
     bool quantized[kMaxRows] = {};
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         for (int j = start[i]; j < start[i + 1]; ++j) {
-            if ((j - start[i]) % kernels::cpu::MAXT == 0) {   // a job takes MAXT rows: the expert's next rows start another
+            if ((j - start[i]) % job_max_t == 0) {   // pack up to kJobMaxT rows in NUMA mode to avoid 2-4x DRAM re-reads
                 if (n == kMaxJobs) break;
                 cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
                 cpu_jobs_[n].blob = lk.host[i];

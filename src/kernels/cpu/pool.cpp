@@ -668,6 +668,15 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
         }
     };
 
+    auto ff_row = [&](int e, int t) -> float* {
+        return numa_use_wide_ ? (numa_ff_.data() + ((size_t) e * (size_t) numa_max_nt_ + (size_t) t) * numa_ff_stride_)
+                              : split_multi_[(size_t) e].ff[t];
+    };
+    auto hq_row = [&](int e, int t) -> uint8_t* {
+        return numa_use_wide_ ? (numa_hq_.data() + ((size_t) e * (size_t) numa_max_nt_ + (size_t) t) * numa_hq_stride_)
+                              : split_multi_[(size_t) e].hq[t];
+    };
+
     if (numa_host_assist_ && g == numa_host_group_) {
         const int gu_ch = numa_h_gu_chunk_;
         const int gu_per = g_ff / gu_ch;
@@ -689,22 +698,20 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                     std::memcpy(dst + up_off_s + (size_t) r0 * gu_row, j.blob + f.up_off + g_row_off, n_gu_b);
                 }
             }
-            SplitBufMulti& sb = split_multi_[(size_t) e];
-            float* ff_off[MAXT];
-            for (int t = 0; t < j.nt; ++t) ff_off[t] = sb.ff[t] + g_ff_r0;
+            float* ff_off[kJobMaxT];
+            for (int t = 0; t < j.nt; ++t) ff_off[t] = ff_row(e, t) + g_ff_r0;
             run_gu(j, ff_off, r0, r0 + gu_ch);
             if (pipe) {
                 if (numa_gu_exp_left_[g].gu_left[e].fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     for (int t = 0; t < j.nt; ++t)
-                        native_quant_q8_0_slice(sb.ff[t] + g_ff_r0, sb.hq[t] + hq_off, g_ff);
+                        native_quant_q8_0_slice(ff_row(e, t) + g_ff_r0, hq_row(e, t) + hq_off, g_ff);
                     numa_exp_ready_[e].v.fetch_add(1, std::memory_order_acq_rel);
                 }
             } else if (numa_h_gu_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == gu_tot) {
                 for (int ex = 0; ex < n_exp; ++ex) {
                     const ExpertJobMulti& jx = mjobs_[ex];
-                    SplitBufMulti& sbx = split_multi_[(size_t) ex];
                     for (int t = 0; t < jx.nt; ++t)
-                        native_quant_q8_0_slice(sbx.ff[t] + g_ff_r0, sbx.hq[t] + hq_off, g_ff);
+                        native_quant_q8_0_slice(ff_row(ex, t) + g_ff_r0, hq_row(ex, t) + hq_off, g_ff);
                 }
                 numa_nodes_ready_.fetch_add(1, std::memory_order_acq_rel);
             }
@@ -736,11 +743,10 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                 uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
                 std::memcpy(dst + (size_t) r0 * f.d_row, j.blob + f.down_off + d_row_off, n_d_b);
             }
-            SplitBufMulti& sb = split_multi_[(size_t) e];
-            const void* hqp[MAXT];
-            float* out_off[MAXT];
+            const void* hqp[kJobMaxT];
+            float* out_off[kJobMaxT];
             for (int t = 0; t < j.nt; ++t) {
-                hqp[t] = sb.hq[t];
+                hqp[t] = hq_row(e, t);
                 out_off[t] = j.out[t] + g_d_r0;
             }
             run_down(e, j, hqp, out_off, r0, r0 + d_ch);
@@ -758,7 +764,8 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
         const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
         return e && e[0] == '1';
     }();
-    const bool sparse_down = sparse_down_opt && gateless && cpu_avx2_ok() && mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
+    const bool sparse_down =
+        !numa_use_wide_ && sparse_down_opt && gateless && cpu_avx2_ok() && mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
 
     for (int e = 0; e < n_exp; ++e) {
         const ExpertJobMulti& j = mjobs_[e];
@@ -773,14 +780,13 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                 std::memcpy(dst + up_off_s + (size_t) w_r0 * gu_row, j.blob + f.up_off + g_row_off, n_gu_b);
             }
         }
-        SplitBufMulti& sb = split_multi_[(size_t) e];
-        float* ff_off[MAXT];
-        for (int t = 0; t < j.nt; ++t) ff_off[t] = sb.ff[t] + g_ff_r0;
+        float* ff_off[kJobMaxT];
+        for (int t = 0; t < j.nt; ++t) ff_off[t] = ff_row(e, t) + g_ff_r0;
         run_gu(j, ff_off, w_r0, w_r1);
         if (pipe && !sparse_down) {
             if (numa_gu_exp_left_[g].gu_left[e].fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 for (int t = 0; t < j.nt; ++t)
-                    native_quant_q8_0_slice(sb.ff[t] + g_ff_r0, sb.hq[t] + hq_off, g_ff);
+                    native_quant_q8_0_slice(ff_row(e, t) + g_ff_r0, hq_row(e, t) + hq_off, g_ff);
                 numa_exp_ready_[e].v.fetch_add(1, std::memory_order_acq_rel);
             }
         }
@@ -804,9 +810,8 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
             } else {
                 for (int e = 0; e < n_exp; ++e) {
                     const ExpertJobMulti& j = mjobs_[e];
-                    SplitBufMulti& sb = split_multi_[(size_t) e];
                     for (int t = 0; t < j.nt; ++t)
-                        native_quant_q8_0_slice(sb.ff[t] + g_ff_r0, sb.hq[t] + hq_off, g_ff);
+                        native_quant_q8_0_slice(ff_row(e, t) + g_ff_r0, hq_row(e, t) + hq_off, g_ff);
                 }
             }
             numa_nodes_ready_.fetch_add(1, std::memory_order_acq_rel);
@@ -858,11 +863,10 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                 uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
                 std::memcpy(dst + (size_t) wd_r0 * f.d_row, j.blob + f.down_off + d_row_off, n_d_b);
             }
-            SplitBufMulti& sb = split_multi_[(size_t) e];
-            const void* hqp[MAXT];
-            float* out_off[MAXT];
+            const void* hqp[kJobMaxT];
+            float* out_off[kJobMaxT];
             for (int t = 0; t < j.nt; ++t) {
-                hqp[t] = sb.hq[t];
+                hqp[t] = hq_row(e, t);
                 out_off[t] = j.out[t] + g_d_r0;
             }
             run_down(e, j, hqp, out_off, wd_r0, wd_r1);
@@ -1270,6 +1274,21 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pend_n_ = n;
         return true;
     }
+    bool has_wide = false;
+    for (int e = 0; e < n; ++e)
+        if (jobs[e].nt > MAXT) { has_wide = true; break; }
+    if (has_wide) {
+        split_wide_jobs(jobs, n, fallback_jobs_);
+        if ((int) fallback_jobs_.size() > kMaxSplitMulti) {
+            core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
+            run_split_multi_native_locked(f, fallback_jobs_.data(), (int) fallback_jobs_.size());
+            batch_held_.store(false, std::memory_order_release);
+            batch_gate_.release();
+            return false;
+        }
+        jobs = fallback_jobs_.data();
+        n = (int) fallback_jobs_.size();
+    }
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     if (n_groups_ > 0) {
         // each group's share of the rows in its own list, the same parts per expert in each
@@ -1337,12 +1356,58 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     batch_gate_.release();
 }
 
+int ExpertPool::numa_job_max_t(const NativeFmt& f) const {
+    static const bool wide_opt = [] {
+        const char* e = std::getenv("BASALT_MXFP4_WIDE_T");
+        return !e || e[0] != '0';
+    }();
+    if (!wide_opt || numa_G_ < 2 || tune_low_ != 0 ||
+        f.gu_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.d_act != GGML_TYPE_Q8_0 ||
+        f.n_ffk != f.n_ff || (f.n_ff % numa_G_ != 0) || ((f.n_ff / numa_G_) % 32 != 0) ||
+        (f.n_embd % numa_G_ != 0) || !mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+        return MAXT;
+    }
+    return kJobMaxT;
+}
+
+void ExpertPool::split_wide_jobs(const ExpertJobMulti* jobs, int n, std::vector<ExpertJobMulti>& out) const {
+    out.clear();
+    out.reserve((size_t) n * 2);
+    for (int e = 0; e < n; ++e) {
+        const ExpertJobMulti& j = jobs[e];
+        if (j.nt <= MAXT) {
+            out.push_back(j);
+            continue;
+        }
+        for (int t0 = 0; t0 < j.nt; t0 += MAXT) {
+            ExpertJobMulti c{};
+            c.blob = j.blob;
+            c.fmt = j.fmt;
+            c.act_q8_1 = j.act_q8_1;
+            for (int g = 0; g < 8; ++g) c.numa_blobs[g] = j.numa_blobs[g];
+            c.numa_dirty = (t0 == 0) ? j.numa_dirty : nullptr;
+            const int k = (std::min)(MAXT, j.nt - t0);
+            c.nt = k;
+            for (int t = 0; t < k; ++t) {
+                c.nact[t] = j.nact[t0 + t];
+                c.out[t] = j.out[t0 + t];
+            }
+            out.push_back(c);
+        }
+    }
+}
+
 bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share, uint32_t& ep) {
     if (numa_G_ < 2 || tune_low_ != 0 || active_.load(std::memory_order_acquire) != n_ ||
         f.gu_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.d_act != GGML_TYPE_Q8_0 ||
         f.n_ffk != f.n_ff || (f.n_ff % numa_G_ != 0) || ((f.n_ff / numa_G_) % 32 != 0) ||
         (f.n_embd % numa_G_ != 0) || !mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         return false;
+    }
+    int max_nt = 0;
+    for (int e = 0; e < n; ++e) {
+        if (jobs[e].nt > kJobMaxT) return false;
+        if (jobs[e].nt > max_nt) max_nt = jobs[e].nt;
     }
     for (int i = 0; i < n; ++i) {
         if (jobs[i].fmt != nullptr || jobs[i].numa_blobs[0] == nullptr) return false;
@@ -1374,7 +1439,17 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
     }();
     const int g_ff = (int) f.n_ff / numa_G_;
     const int g_d = (int) f.n_embd / numa_G_;
-    const bool sparse_down = sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() &&
+    numa_use_wide_ = (max_nt > MAXT);
+    if (numa_use_wide_) {
+        numa_max_nt_ = max_nt;
+        numa_ff_stride_ = ((size_t) f.n_ff + 15u) & ~(size_t) 15u;
+        numa_hq_stride_ = (((size_t) (f.n_ff / 32) * 34u) + 63u) & ~(size_t) 63u;
+        const size_t need_ff = (size_t) n * (size_t) max_nt * numa_ff_stride_;
+        const size_t need_hq = (size_t) n * (size_t) max_nt * numa_hq_stride_;
+        if (numa_ff_.size() < need_ff) numa_ff_.resize(need_ff);
+        if (numa_hq_.size() < need_hq) numa_hq_.resize(need_hq);
+    }
+    const bool sparse_down = !numa_use_wide_ && sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() &&
                              mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
     // Pick wider 4-row-aligned chunks on the host-assisted node (~8 chunks/exp for n>=4, ~10-12 for small n)
     // to cut atomic RMWs and TokBufFast prep churn while preserving tail balance when core 0 joins late.
@@ -1434,7 +1509,18 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
             hstate_.store(kIdle, std::memory_order_relaxed);
             hstate_ms_.store(now_ms(), std::memory_order_relaxed);
         } else {
-            run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
+            bool has_wide = false;
+            for (int e = 0; e < nb; ++e)
+                if (jobs[b0 + e].nt > MAXT) { has_wide = true; break; }
+            if (has_wide) {
+                split_wide_jobs(jobs + b0, nb, fallback_jobs_);
+                for (int s0 = 0; s0 < (int) fallback_jobs_.size(); s0 += kMaxSplitMulti) {
+                    const int sb = (std::min)(kMaxSplitMulti, (int) fallback_jobs_.size() - s0);
+                    run_phase(8, split_multi_batch(f, fallback_jobs_.data() + s0, sb, gu_share));
+                }
+            } else {
+                run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
+            }
         }
         // the three steps are not timed apart: the batch's time is shared out by the bytes of the two projections
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();

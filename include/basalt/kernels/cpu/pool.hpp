@@ -36,15 +36,18 @@
 
 namespace basalt::kernels::cpu {
 
+/// Max tokens packed into one NUMA MXFP4 ExpertJobMulti (L1D weight-reuse tiling avoids 2-4x DRAM re-reads).
+inline constexpr int kJobMaxT = 32;
+
 /// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output is bitwise the
 /// single-token job's.
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
     int nt = 0;
     const ActQ* act[MAXT] = {};
-    float* out[MAXT] = {};
+    float* out[kJobMaxT] = {};
     /// a native pack's activations (the layer's `vec_dot_type`), one per token.
-    const void* nact[MAXT] = {};
+    const void* nact[kJobMaxT] = {};
     /// optional per-job format override for v8 per-expert layers (falls back to batch format when null).
     const NativeFmt* fmt = nullptr;
     /// optional per-NUMA-node row-sharded MXFP4 blobs (populated when --numa-shard / BASALT_NUMA_SHARD=1 is active).
@@ -149,6 +152,8 @@ public:
     int numa_node_id(int g) const { return (g >= 0 && g < numa_G_) ? numa_node_id_[g] : -1; }
     /// First pinned physical CPU of NUMA group g (for pinning shard builder threads).
     int numa_first_cpu(int g) const { return (g >= 0 && g < numa_G_) ? numa_first_cpu_[g] : -1; }
+    /// Max tokens per ExpertJobMulti directly supported by NUMA mode 10 (kJobMaxT when wide MXFP4 tiling is active).
+    int numa_job_max_t(const NativeFmt& f) const;
     /// The group of the processor the calling thread runs on (0 without split_by_groups).
     int group_here() const;
     /// Warming (with split_by_groups): byte ranges read into the caches of the group that computes them, by the parked
@@ -387,6 +392,15 @@ private:
     alignas(64) std::atomic<int> numa_h_gu_next_{0};
     alignas(64) std::atomic<int> numa_h_gu_done_{0};
     alignas(64) std::atomic<int> numa_h_d_next_{0};
+    // Lazy NUMA-only intermediate buffers for wide-nt jobs (nt > MAXT, up to kJobMaxT) so SplitBufMulti stays compact.
+    bool numa_use_wide_ = false;
+    int numa_max_nt_ = 0;
+    size_t numa_ff_stride_ = 0;
+    size_t numa_hq_stride_ = 0;
+    std::vector<float> numa_ff_;
+    std::vector<uint8_t> numa_hq_;
+    std::vector<ExpertJobMulti> fallback_jobs_;
+    void split_wide_jobs(const ExpertJobMulti* jobs, int n, std::vector<ExpertJobMulti>& out) const;
     void prefetch_numa_down_until_ready(int e, int target, const uint8_t* p, size_t bytes) const;
     void drain_numa(int id, uint32_t epoch);
 };

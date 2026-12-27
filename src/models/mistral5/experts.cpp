@@ -139,6 +139,7 @@ struct TierExperts::Impl {
             peer_ran[c] = 1;
             peer_on = true;
         }
+        const int job_max_t = tier->pool() ? tier->pool()->numa_job_max_t(tier->fmt(layer)) : cpu::MAXT;
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
         int nj = 0;
@@ -147,7 +148,7 @@ struct TierExperts::Impl {
             if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
             const bool first_chunk = (j < 0);
-            if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
+            if (j < 0 || jobs[(size_t) j].nt == job_max_t) {
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
                 jobs[(size_t) j].blob = blob[base + e];

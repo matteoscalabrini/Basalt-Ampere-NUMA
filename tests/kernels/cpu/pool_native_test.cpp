@@ -595,6 +595,57 @@ int main(int argc, char** argv) {
         }
     }
 
+    {   // wide-nt (nt > MAXT, up to kJobMaxT=32): verify split_wide_jobs fallback (mode 8) matches MAXT chunks bitwise
+        cpu::NativeFmt wf{};
+        std::string werr;
+        const int wH = 512, wFF = 256;
+        if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, wH, wFF, wf, werr)) {
+            std::printf("FAIL: wide_nt_pool native_fmt: %s\n", werr.c_str());
+            ++bad;
+        } else {
+            const int wN = 3;
+            std::vector<std::vector<uint8_t>> wblobs((size_t) wN, std::vector<uint8_t>(wf.bytes));
+            for (int e = 0; e < wN; ++e) fill_blob(wblobs[(size_t) e].data(), wf, 9000u + (uint64_t) e);
+            std::vector<std::vector<uint8_t>> wacts((size_t) cpu::kJobMaxT, std::vector<uint8_t>(wf.act_bytes));
+            std::vector<float> wx((size_t) wH);
+            for (int t = 0; t < cpu::kJobMaxT; ++t) {
+                for (int i = 0; i < wH; ++i) wx[(size_t) i] = std::sin((float) (t * 13 + i) * 0.021f) * 0.6f;
+                cpu::native_quant_act(wf, wx.data(), wacts[(size_t) t].data());
+            }
+            for (int nt : {9, 16, 24, 32}) {
+                std::vector<float> ref((size_t) wN * (size_t) nt * (size_t) wH, 0.f);
+                std::vector<float> got((size_t) wN * (size_t) nt * (size_t) wH, 0.f);
+                std::vector<cpu::ExpertJobMulti> jref, jwide;
+                for (int e = 0; e < wN; ++e) {
+                    for (int t0 = 0; t0 < nt; t0 += cpu::MAXT) {
+                        cpu::ExpertJobMulti j{};
+                        j.blob = wblobs[(size_t) e].data();
+                        j.nt = std::min(cpu::MAXT, nt - t0);
+                        for (int t = 0; t < j.nt; ++t) {
+                            j.nact[t] = wacts[(size_t) (t0 + t)].data();
+                            j.out[t] = ref.data() + ((size_t) e * (size_t) nt + (size_t) (t0 + t)) * (size_t) wH;
+                        }
+                        jref.push_back(j);
+                    }
+                    cpu::ExpertJobMulti jw{};
+                    jw.blob = wblobs[(size_t) e].data();
+                    jw.nt = nt;
+                    for (int t = 0; t < nt; ++t) {
+                        jw.nact[t] = wacts[(size_t) t].data();
+                        jw.out[t] = got.data() + ((size_t) e * (size_t) nt + (size_t) t) * (size_t) wH;
+                    }
+                    jwide.push_back(jw);
+                }
+                pool.run_split_multi_native(wf, jref.data(), (int) jref.size(), false);
+                pool.run_split_multi_native(wf, jwide.data(), (int) jwide.size(), false);
+                if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) != 0) {
+                    std::printf("FAIL: wide_nt_pool fallback nt=%d mismatch\n", nt);
+                    ++bad;
+                }
+            }
+        }
+    }
+
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
         for (const Format& fm : formats) {
             for (auto shape : {std::pair<int, int>{15, 2}, {96, 8}}) {
