@@ -229,6 +229,10 @@ private:
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
+    bool batch_logits_stale() const { return batch_logits_ != nullptr && batch_logits_gen_ != m_.batch_round_gen(); }
+    float* active_logits() const {
+        return (batch_logits_ != nullptr && batch_logits_gen_ == m_.batch_round_gen()) ? batch_logits_ : logits_;
+    }
     bool check(std::string& err);
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
@@ -285,6 +289,8 @@ private:
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
     float* logits_ = nullptr;                // [kRows][V]
+    float* batch_logits_ = nullptr;          // points into batch().logits while batch_logits_gen_ matches the current round
+    uint64_t batch_logits_gen_ = 0;
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_

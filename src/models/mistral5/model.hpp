@@ -140,6 +140,8 @@ public:
     cudaEvent_t join_ev() const { return join_ev_; }
     PromptPath& prompt() const { return *prompt_; }
     BatchScratch& batch() const { return *batch_; }
+    uint64_t batch_round_gen() const { return batch_round_gen_; }
+    void bump_batch_round_gen() const { ++batch_round_gen_; }
     bool shared_init(std::string& err);
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
@@ -197,6 +199,7 @@ private:
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<BatchScratch> batch_;
+    mutable uint64_t batch_round_gen_ = 0;
     mutable core::SharedKvPool kv_pool_;
 };
 
