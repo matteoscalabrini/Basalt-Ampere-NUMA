@@ -100,6 +100,35 @@ bool pin_current_thread_to_cpu(int cpu) {
 #endif
 }
 
+ScopedCpuPin::ScopedCpuPin(int cpu) {
+#if defined(__linux__)
+    static_assert(sizeof(saved_) >= sizeof(cpu_set_t), "ScopedCpuPin::saved_ too small for cpu_set_t");
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return;
+    cpu_set_t prev;
+    CPU_ZERO(&prev);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(prev), &prev) != 0) return;
+    if (CPU_COUNT(&prev) == 1 && CPU_ISSET(cpu, &prev)) return;
+    cpu_set_t next;
+    CPU_ZERO(&next);
+    CPU_SET(cpu, &next);
+    if (pthread_setaffinity_np(pthread_self(), sizeof(next), &next) == 0) {
+        std::memcpy(saved_, &prev, sizeof(prev));
+        active_ = true;
+    }
+#else
+    (void) cpu;
+#endif
+}
+
+ScopedCpuPin::~ScopedCpuPin() {
+#if defined(__linux__)
+    if (!active_) return;
+    cpu_set_t prev;
+    std::memcpy(&prev, saved_, sizeof(prev));
+    (void) pthread_setaffinity_np(pthread_self(), sizeof(prev), &prev);
+#endif
+}
+
 void set_numa_shard_enabled(bool enabled) {
     g_numa_shard.store(enabled ? 1 : 0, std::memory_order_release);
 }

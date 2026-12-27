@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace basalt::platform {
@@ -27,6 +28,19 @@ void free_numa_bound(void* ptr, size_t bytes);
 
 /// Pins the calling thread to a single logical CPU index. Returns true on success.
 bool pin_current_thread_to_cpu(int cpu);
+
+/// Temporarily pins the calling thread to `cpu` for the lifetime of this scope, restoring its prior
+/// affinity mask on exit so threads spawned later by the caller never inherit a single-core cpuset.
+class ScopedCpuPin {
+public:
+    explicit ScopedCpuPin(int cpu);
+    ~ScopedCpuPin();
+    ScopedCpuPin(const ScopedCpuPin&) = delete;
+    ScopedCpuPin& operator=(const ScopedCpuPin&) = delete;
+private:
+    bool active_ = false;
+    uint64_t saved_[16] = {};
+};
 
 /// Decode-time synchronous PCIe miss offload policy for RAM-resident experts.
 enum class DecodeBusMode : int {

@@ -605,18 +605,11 @@ void ExpertPool::prefetch_numa_down_until_ready(int e, int target, const uint8_t
 
 void ExpertPool::drain_numa(int id, uint32_t epoch) {
     if (id >= n_ || (id < 0 && !numa_host_assist_) || epoch_.load(std::memory_order_acquire) != epoch) return;
-    if (id < 0 && numa_host_cpu_ >= 0) {
-        static const bool pin_host = [] {
-            const char* e = std::getenv("BASALT_NUMA_PIN_HOST");
-            return !e || e[0] != '0';
-        }();
-        if (pin_host) {
-            thread_local int pinned_cpu = -1;
-            if (pinned_cpu != numa_host_cpu_) {
-                if (basalt::platform::pin_current_thread_to_cpu(numa_host_cpu_)) pinned_cpu = numa_host_cpu_;
-            }
-        }
-    }
+    static const bool pin_host = [] {
+        const char* e = std::getenv("BASALT_NUMA_PIN_HOST");
+        return !e || e[0] != '0';
+    }();
+    basalt::platform::ScopedCpuPin host_pin((id < 0 && pin_host) ? numa_host_cpu_ : -1);
     const NativeFmt& f = *nfmt_;
     const int G = numa_G_;
     const int g = (id >= 0) ? numa_group_[(size_t) id] : numa_host_group_;
