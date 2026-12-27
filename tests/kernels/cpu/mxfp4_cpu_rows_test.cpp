@@ -612,6 +612,51 @@ int main(int argc, char** argv) {
         std::printf("  act_q8_1_avx2 (%dx%d): bit_diff=%d\n", FF, H, q81_diff);
         if (q81_diff != 0) ++bad;
     }
+    {
+        struct Q80Local { uint16_t d; int8_t qs[32]; };
+        constexpr int H = 256, FF = 64, NTOK = 6;
+        const size_t row_b = (size_t) (H / 32) * 17u;
+        std::vector<uint8_t> blob((size_t) 2 * FF * row_b);
+        std::mt19937 rng(0xC0FFEEu);
+        for (uint8_t& b : blob) b = (uint8_t) (rng() & 0xffu);
+        const cpu::SwiGlu glu{0.f, 0.f, 0.f, false};
+
+        std::vector<std::vector<Q80Local>> q80(NTOK, std::vector<Q80Local>(H / 32));
+        for (int t = 0; t < NTOK; ++t) {
+            for (int ib = 0; ib < H / 32; ++ib) {
+                q80[t][ib].d = (uint16_t) (0x3800u + ((t * 7 + ib) & 0x3ffu));
+                for (int j = 0; j < 32; ++j) q80[t][ib].qs[j] = (int8_t) ((int) (rng() % 251) - 125);
+            }
+        }
+        int pt_diff = 0;
+        auto check_subset = [&](const std::vector<int>& idxs, uint64_t tag) {
+            const int nt = (int) idxs.size();
+            const void* ap[8] = {};
+            std::vector<std::vector<float>> ref(nt, std::vector<float>(FF)), got(nt, std::vector<float>(FF));
+            float *rp[8] = {}, *gp[8] = {};
+            for (int i = 0; i < nt; ++i) {
+                ap[i] = q80[idxs[i]].data();
+                rp[i] = ref[i].data();
+                gp[i] = got[i].data();
+            }
+            cpu::mxfp4_256_gu_rows_fast(blob.data(), row_b, (size_t) FF * row_b, H, glu, ap, nt, rp, 0, FF, false, 0);
+            cpu::mxfp4_256_gu_rows_fast(blob.data(), row_b, (size_t) FF * row_b, H, glu, ap, nt, gp, 0, FF, false, tag);
+            for (int i = 0; i < nt; ++i)
+                for (int r = 0; r < FF; ++r)
+                    if (std::memcmp(&ref[i][r], &got[i][r], sizeof(float)) != 0) ++pt_diff;
+        };
+        const uint64_t tag1 = 0x2000ull;
+        check_subset({0, 1, 2, 3}, tag1);
+        check_subset({0, 1, 2, 3}, tag1);
+        check_subset({0, 2, 4, 5}, tag1);
+        check_subset({1, 3, 4, 5}, tag1);
+        for (int ib = 0; ib < H / 32; ++ib) q80[0][ib].qs[0] = (int8_t) -q80[0][ib].qs[0];
+        check_subset({0, 1, 2, 3}, tag1 + 2);
+        check_subset({0, 1, 2, 3}, tag1 + 3);
+        check_subset({0, 1, 2, 3}, tag1 + 3);
+        std::printf("  prep_tag_cache_avx2 (L1+L2+invalidate): bit_diff=%d\n", pt_diff);
+        if (pt_diff != 0) ++bad;
+    }
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;
