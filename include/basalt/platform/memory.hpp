@@ -209,8 +209,11 @@ struct HostMemory {
 /// v2 reads `<root>/<path>` (memory.max, memory.current, memory.stat).  A group not visible here is read at the mount's
 /// root (a container's own namespace); groups without a readable limit add none; no cgroup file or line is MemAvailable
 /// alone.  False when MemAvailable is missing or a visible v2 limit or its memory.stat is malformed.
+uint64_t arc_evictable_bytes(const std::string& arcstats);
+uint64_t arc_evictable_memory(const std::string& path = "");
+
 bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const std::string& self_cgroup = "",
-                           const std::string& cgroup_root = "");
+                           const std::string& cgroup_root = "", const std::string& arcstats = "");
 
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.

@@ -242,6 +242,7 @@ void set_stdio_binary() {
 }
 
 std::string meminfo_path() { return std::string(); }
+std::string arcstats_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
 
@@ -308,6 +309,7 @@ bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 void set_stdio_binary() {}
 
 std::string meminfo_path() { return "/proc/meminfo"; }
+std::string arcstats_path() { return "/proc/spl/kstat/zfs/arcstats"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
 

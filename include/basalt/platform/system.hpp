@@ -97,6 +97,7 @@ bool stderr_is_terminal();
 /// `meminfo`, this process's cgroup membership and the cgroup mount. Empty where there is no such file, and the OS
 /// call (`available_memory`) is the reading.
 std::string meminfo_path();
+std::string arcstats_path();
 std::string self_cgroup_path();
 std::string cgroup_root();
 
