@@ -19,6 +19,10 @@ namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
 }
 
+void Session::between_requests() {
+    if (core::ExpertTier* t = m_.tier(); t && t->peer_shadow_ram()) (void) t->reconcile_peers_idle();
+}
+
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     refused = false;
     if (positions <= backed_) return true;

@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/platform/numa.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -371,9 +372,33 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
+    // Peer shadow RAM: keep permanent pinned+NUMA RAM copies of peer-resident experts when ample RAM is free.
+    // Eliminates D2H evictions, spare_ 1-per-layer serialization, and NUMA dirty resyncs during peer swaps.
+    peer_shadow_ram_ = false;
+    if (!peers_.empty() && homes_.peer > 0 && homes_.file == 0 && homes_.ram > 0 && !any_per_expert && !peer_compact_ && !unified) {
+        const char* ps_env = std::getenv("BASALT_PEER_SHADOW_RAM");
+        const bool force_off = ps_env && ps_env[0] == '0';
+        const bool force_on = ps_env && ps_env[0] == '1';
+        if (!force_off) {
+            const uint64_t extra_pin = (uint64_t) homes_.peer * one_each_ram;
+            const bool numa_on = platform::numa_shard_enabled();
+            const uint64_t base_ram = (uint64_t) (homes_.ram + 1) * one_each_ram;
+            const uint64_t base_numa = numa_on ? (uint64_t) homes_.ram * one_each_ram : 0ull;
+            const uint64_t extra_total = extra_pin * (numa_on ? 2ull : 1ull);
+            constexpr uint64_t kShadowHeadroom = 64ull << 30;
+            const uint64_t need_auto = tier_reserve + base_ram + base_numa + extra_total + kShadowHeadroom;
+            if (force_on || (!ram_given && avail > need_auto)) {
+                peer_shadow_ram_ = true;
+                basalt::log::info(s_.area.c_str(),
+                                  "peer shadow RAM active (+%.1f GiB pinned%s, H2D-only peer swaps)",
+                                  (double) extra_pin / 1073741824.0,
+                                  numa_on ? " + NUMA shadow" : "");
+            }
+        }
+    }
     const uint64_t est_ram_bytes =
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
-                        : (uint64_t) (homes_.ram + 1) * one_each_ram;
+                        : (uint64_t) (homes_.ram + (peer_shadow_ram_ ? homes_.peer : 0) + (peer_shadow_ram_ && homes_.main == 0 ? 0 : 1)) * one_each_ram;
     const uint64_t ram_floor = tier_reserve + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
     // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load

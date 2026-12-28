@@ -133,7 +133,7 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
             return false;
         };
         const auto place = [&](int e) {
-            if (!pinned(l, e) || held(e)) return true;
+            if (!pinned(l, e) || held(e) || on_peer(l, e)) return true;
             if (!bulk_place(l, e)) return false;
             --empty;
             return true;
@@ -151,13 +151,13 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
             // never let restore() evict an already-resident expert; bulk_place only takes empty fitting slots.
             std::vector<int32_t> keep_rem;
             for (int32_t e : r) {
-                if (!pinned(l, e) || held(e)) continue;
+                if (!pinned(l, e) || held(e) || on_peer(l, e)) continue;
                 if (empty <= 0 || !place(e)) keep_rem.push_back(e);
             }
             r = std::move(keep_rem);
             for (int k = 0; ranked_too && k < n_expert_ && empty > 0; ++k) {
                 const int e = ranked(l, k);
-                if (pinned(l, e) && !held(e)) (void) place(e);
+                if (pinned(l, e) && !held(e) && !on_peer(l, e)) (void) place(e);
             }
         }
     }

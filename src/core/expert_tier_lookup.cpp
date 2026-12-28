@@ -48,10 +48,12 @@ void ExpertTier::apply(const PeerMove& m) {
     core::PeerExperts* p = peers_[(size_t) m.card].get();   // m.slot is that card's local slot
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
-    ram_idx_[base + m.out] = m.place;
-    spare_[(size_t) m.layer] = ram_idx_[base + m.in];
-    ram_idx_[base + m.in] = -1;
-    mark_numa_dirty(m.layer, m.place);
+    if (!peer_shadow_ram_) {
+        ram_idx_[base + m.out] = m.place;
+        spare_[(size_t) m.layer] = ram_idx_[base + m.in];
+        ram_idx_[base + m.in] = -1;
+        mark_numa_dirty(m.layer, m.place);
+    }
     // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer.
     const int32_t ms = res_[base + m.in];
     if (ms >= 0) {
@@ -238,7 +240,7 @@ uint64_t ExpertTier::ram_bytes() const {
     for (int l = 0; l < n_layers_; ++l)
         n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                  ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + 1) * s_.layers[(size_t) l].blob_bytes;
+                 : (uint64_t) (cover_ + (peer_shadow_ram_ && homes_.main == 0 ? 0 : 1)) * s_.layers[(size_t) l].blob_bytes;
     return n;
 }
 
@@ -626,9 +628,21 @@ void ExpertTier::issue_peer(int layer, int pieces) {
     for (PeerMove& m : peer_moves_)
         if (m.layer == layer && m.in_off < m.in_bytes)
             (void) drain_peer(m, std::numeric_limits<int>::max());
-    for (size_t i = 0; i < peer_moves_.size() && pieces > 0; ++i)
-        if (peer_moves_[i].in_off < peer_moves_[i].in_bytes)
-            pieces -= drain_peer(peer_moves_[i], pieces);
+    if (pieces <= 0) return;
+    if (pieces == kAllPieces) {
+        for (PeerMove& m : peer_moves_)
+            if (m.in_off < m.in_bytes) (void) drain_peer(m, std::numeric_limits<int>::max());
+        return;
+    }
+    // Per-peer piece budget: each peer GPU owns an independent PCIe link, so all peers advance concurrently.
+    std::array<int, 16> card_budget{};
+    const size_t nc = std::min<size_t>(peers_.size(), card_budget.size());
+    for (size_t c = 0; c < nc; ++c) card_budget[c] = pieces;
+    for (PeerMove& m : peer_moves_) {
+        if (m.in_off >= m.in_bytes) continue;
+        const size_t c = (size_t) m.card;
+        if (c < nc && card_budget[c] > 0) card_budget[c] -= drain_peer(m, card_budget[c]);
+    }
 }
 
 void ExpertTier::issue(int layer, int pieces) {
@@ -645,8 +659,17 @@ void ExpertTier::issue(int layer, int pieces) {
                 }
     }
     gap_marked_ = false;
-    // the second card's own bus: what one head leaves it (the rest at the window's end)
-    if (!peer_moves_.empty()) issue_peer(layer, pieces == kAllPieces ? pieces : std::min(pieces, core::policy::kPeerGapPieces));
+    // each second card's own bus: what one head leaves it (the rest at the window's end)
+    if (!peer_moves_.empty()) {
+        static const int peer_gap_env = [] {
+            const char* e = std::getenv("BASALT_PEER_GAP_PIECES");
+            return (e && e[0]) ? std::atoi(e) : -1;
+        }();
+        const int peer_cap = peer_gap_env > 0
+                                 ? peer_gap_env
+                                 : (peer_shadow_ram_ ? std::max(core::policy::kPeerGapPieces, 6) : core::policy::kPeerGapPieces);
+        issue_peer(layer, pieces == kAllPieces ? pieces : std::min(pieces, peer_cap));
+    }
     if (queue_.empty()) return;
     const uint64_t P = core::policy::kPieceBytes;
     // A copy engine takes copies in the order they were queued, whatever their stream: a copy queued later (a layer's
@@ -705,7 +728,7 @@ void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
     if (!main && !far) return;
     if (far) {
         // A peer refill waiting for this merge can block the doorbell's input copy on the same copy engine.
-        // Wait on the host so the peer can finish the visits the merge needs.
+        // Wait on the host so the peer can finish the visits the merge needs before issuing H2D refills.
         if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier peer merge layer %d sync: %s", layer, cudaGetErrorString(ce));
             tier_failed_ = true;
@@ -892,7 +915,7 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
+        if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
         if (move_to_peer(layer, lk.experts[i], lk.host[i])) continue;

@@ -328,6 +328,10 @@ public:
     /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
     void issue_after(int layer, cudaEvent_t ev);
     static constexpr int kAllPieces = 1 << 20;
+    /// True when peer-resident experts keep permanent pinned+NUMA RAM shadows (enabling zero-D2H H2D-only peer swaps).
+    bool peer_shadow_ram() const { return peer_shadow_ram_; }
+    /// Idle-gap bulk peer reconciler: promotes hot RAM-only experts onto peers (H2D-only, zero D2H) when peer_shadow_ram_.
+    int reconcile_peers_idle(int max_swaps_per_layer = -1);
     /// Starts the bus copy of the pinned misses of `lk` beyond the CPU's half (core::policy::bus_count) into the VRAM tier; those
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
     /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
@@ -552,6 +556,9 @@ private:
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
+    bool on_peer(int layer, int e) const { return !peers_.empty() && home_card(layer, e) >= 0; }
+    bool peer_slot_in_flight(int layer, int card, int32_t local) const;
+    bool peer_expert_in_flight(int layer, int e) const;
     bool cuda_pinned(int layer) const {
         return layer >= 0 && (size_t) layer < ram_pins_.size() && ram_pins_[(size_t) layer].registered_bytes > 0;
     }
@@ -754,6 +761,7 @@ private:
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
     std::vector<uint64_t> peer_init_room_;                    ///< [card] free peer VRAM before open_slots
     bool peer_compact_ = false;                               ///< true when peer slots use exact v8 per-expert sizes
+    bool peer_shadow_ram_ = false;                            ///< true when peer homes keep permanent RAM+NUMA shadows
     uint64_t peer_prefill_keep(uint64_t room) const {
         if (s_.peer_prefill_reserve_bytes == 0) return 0;
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);

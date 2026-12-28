@@ -6,6 +6,12 @@
 namespace basalt::models::deepseek41 {
 
 void Session::between_requests() {
+    for (int card = 0; card < m_.cards(); ++card) {
+        if (const auto& t = m_.shared_tier(card).tier; t && t->peer_shadow_ram()) {
+            core::OnDevice here(m_.card_device(card));
+            (void) t->reconcile_peers_idle();
+        }
+    }
     const auto& opt = m_.tiers();
     if (core::profile_save_due(!opt.expert_profile_save.empty(), opt.expert_profile_save_min,
                                profile_saved_at_, std::chrono::steady_clock::now())) save_profile("periodic");
