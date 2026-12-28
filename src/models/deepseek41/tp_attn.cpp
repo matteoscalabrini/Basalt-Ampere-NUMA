@@ -440,7 +440,31 @@ void TpAttn::evict_win_r(int R) {
     }
 }
 
+void TpAttn::enqueue_peer_layer(int r, int il, int R, float* d_q_dst_gpu0, const RopeTable& rope, cudaStream_t st) const {
+    const int H = heads_per_rank_;
+    const int G = groups_per_rank_;
+    const int oa_width = G * kAttnOutRank;
+    PeerCtrl* ctrl = peer_d_ctrl_[(size_t) r];
+    // Phase 1: q_b -> fused RoPE + posted P2P copy into GPU 0 q_ -> signal done_qb
+    tp_attn_kernels::wait_next_word(&ctrl->go_qb, &ctrl->seen_qb, d_abort_[(size_t) r], st);
+    kernels::native_mmvq(kMxfp8Type, qb_[(size_t) r][(size_t) il], peer_d_qr_q8_[(size_t) r],
+                         peer_d_q_local_[(size_t) r], kAttnQRank, H * kAttnHeadDim, R, st);
+    tp_attn_kernels::rope_and_copy_q_local(peer_d_q_local_[(size_t) r], d_q_dst_gpu0, peer_d_qpos_[(size_t) r],
+                                           rope, R, H, r * H, st);
+    tp_attn_kernels::signal_seen(&d_ctrl0_->done_qb[r - 1], &ctrl->seen_qb, st);
+
+    // Phase 2: grouped wo_a -> Q8_1 -> wo_b writing directly P2P into GPU 0 out_partial -> signal done_out
+    tp_attn_kernels::wait_next_word(&ctrl->go_out, &ctrl->seen_out, d_abort_[(size_t) r], st);
+    kernels::native_mxfp8_mmvq_grouped(oa_[(size_t) r][(size_t) il], peer_d_attn_q8_[(size_t) r],
+                                       peer_d_oa_[(size_t) r], kAttnGroupIn, kAttnOutRank, G, R, st);
+    kernels::native_quantize_q8_1(peer_d_oa_[(size_t) r], peer_d_oa_q8_[(size_t) r], oa_width, R, st);
+    kernels::native_mmvq(kMxfp8Type, ob_[(size_t) r][(size_t) il], peer_d_oa_q8_[(size_t) r],
+                         d_out_partial_[(size_t) r], oa_width, kAttnEmbd, R, st);
+    tp_attn_kernels::signal_seen(&d_ctrl0_->done_out[r - 1], &ctrl->seen_out, st);
+}
+
 bool TpAttn::prepare_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& rope, std::string& err) {
+    eager_pending_.active = false;
     if (R < 1 || R > max_rows_ || il < 0 || il >= n_layers_) {
         err = "tp_attn: prepare_peers out of range (il=" + std::to_string(il) + ", R=" + std::to_string(R) + ")";
         return false;
@@ -478,9 +502,6 @@ bool TpAttn::prepare_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& 
         if (live >= kMaxSinglePeerRs && oldest_r > 0) evict_single_r(oldest_r);
     }
     single_r_tick_[(size_t) R] = ++graph_tick_;
-    const int H = heads_per_rank_;
-    const int G = groups_per_rank_;
-    const int oa_width = G * kAttnOutRank;
 
     for (int r = 1; r < tp_n_; ++r) {
         PeerGraphEntry& ge = peer_graphs_[(size_t) r][idx];
@@ -495,24 +516,7 @@ bool TpAttn::prepare_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& 
             err = "tp_attn: peer graph capture begin failed on GPU " + std::to_string(devs_[(size_t) r]);
             return false;
         }
-        PeerCtrl* ctrl = peer_d_ctrl_[(size_t) r];
-        // Phase 1: q_b -> fused RoPE + posted P2P copy into GPU 0's q_ -> signal done_qb
-        tp_attn_kernels::wait_next_word(&ctrl->go_qb, &ctrl->seen_qb, d_abort_[(size_t) r], st);
-        kernels::native_mmvq(kMxfp8Type, qb_[(size_t) r][(size_t) il], peer_d_qr_q8_[(size_t) r],
-                             peer_d_q_local_[(size_t) r], kAttnQRank, H * kAttnHeadDim, R, st);
-        tp_attn_kernels::rope_and_copy_q_local(peer_d_q_local_[(size_t) r], d_q_dst_gpu0, peer_d_qpos_[(size_t) r],
-                                               rope, R, H, r * H, st);
-        tp_attn_kernels::signal_seen(&d_ctrl0_->done_qb[r - 1], &ctrl->seen_qb, st);
-
-        // Phase 2: grouped wo_a -> Q8_1 -> wo_b writing directly P2P into GPU 0's out_partial -> signal done_out
-        tp_attn_kernels::wait_next_word(&ctrl->go_out, &ctrl->seen_out, d_abort_[(size_t) r], st);
-        kernels::native_mxfp8_mmvq_grouped(oa_[(size_t) r][(size_t) il], peer_d_attn_q8_[(size_t) r],
-                                           peer_d_oa_[(size_t) r], kAttnGroupIn, kAttnOutRank, G, R, st);
-        kernels::native_quantize_q8_1(peer_d_oa_[(size_t) r], peer_d_oa_q8_[(size_t) r], oa_width, R, st);
-        kernels::native_mmvq(kMxfp8Type, ob_[(size_t) r][(size_t) il], peer_d_oa_q8_[(size_t) r],
-                             d_out_partial_[(size_t) r], oa_width, kAttnEmbd, R, st);
-        tp_attn_kernels::signal_seen(&d_ctrl0_->done_out[r - 1], &ctrl->seen_out, st);
-
+        enqueue_peer_layer(r, il, R, d_q_dst_gpu0, rope, st);
         cudaGraph_t g = nullptr;
         const cudaError_t ce = cudaStreamEndCapture(st, &g);
         if (ce != cudaSuccess) {
@@ -520,8 +524,25 @@ bool TpAttn::prepare_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& 
             err = std::string("tp_attn: peer graph capture end failed: ") + cudaGetErrorString(ce);
             return false;
         }
-        const cudaError_t ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
+        cudaError_t ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
+        if (ci == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            for (int q = 1; q <= max_rows_; ++q) {
+                evict_win_r(q);
+                if (q != R) evict_single_r(q);
+            }
+            ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
+        }
         cudaGraphDestroy(g);
+        if (ci == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            if (!logged_eager_oom_) {
+                logged_eager_oom_ = true;
+                basalt::log::warn("basalt deepseek41", "tp_attn: peer graph instantiate out of memory, falling back to eager peer launch");
+            }
+            eager_pending_ = EagerPending{il, R, d_q_dst_gpu0, rope, true};
+            return true;
+        }
         if (ci != cudaSuccess) {
             err = std::string("tp_attn: peer graph instantiate failed: ") + cudaGetErrorString(ci);
             return false;
@@ -537,19 +558,24 @@ bool TpAttn::launch_peers(int il, int R, std::string& err) {
         return false;
     }
     const size_t idx = (size_t) il * (size_t) (max_rows_ + 1) + (size_t) R;
+    const bool use_eager = eager_pending_.active && eager_pending_.il == il && eager_pending_.R == R;
     for (int r = 1; r < tp_n_; ++r) {
         core::OnDevice here(devs_[(size_t) r]);
         PeerGraphEntry& ge = peer_graphs_[(size_t) r][idx];
-        if (!ge.exec) {
+        if (ge.exec && (!use_eager || ge.q_dst == eager_pending_.q_dst)) {
+            const cudaError_t cl = cudaGraphLaunch(ge.exec, peer_stream_[(size_t) r]);
+            if (cl != cudaSuccess) {
+                err = std::string("tp_attn: peer graph launch failed: ") + cudaGetErrorString(cl);
+                return false;
+            }
+        } else if (use_eager) {
+            enqueue_peer_layer(r, il, R, eager_pending_.q_dst, eager_pending_.rope, peer_stream_[(size_t) r]);
+        } else {
             err = "tp_attn: launch_peers called before prepare_peers";
             return false;
         }
-        const cudaError_t cl = cudaGraphLaunch(ge.exec, peer_stream_[(size_t) r]);
-        if (cl != cudaSuccess) {
-            err = std::string("tp_attn: peer graph launch failed: ") + cudaGetErrorString(cl);
-            return false;
-        }
     }
+    eager_pending_.active = false;
     return true;
 }
 
@@ -643,8 +669,10 @@ bool TpAttn::prepare_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, 
         cudaError_t ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
         if (ci == cudaErrorMemoryAllocation) {
             (void) cudaGetLastError();
-            for (int q = 1; q <= max_rows_; ++q)
+            for (int q = 1; q <= max_rows_; ++q) {
+                evict_single_r(q);
                 if (q != R) evict_win_r(q);
+            }
             ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
         }
         cudaGraphDestroy(g);

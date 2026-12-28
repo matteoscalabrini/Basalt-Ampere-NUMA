@@ -689,7 +689,7 @@ uint64_t ExpertTier::peer_shadow_pin_vram() const {
     if (force_off) return 0;
     uint64_t total_peer_vram = 0;
     for (const auto& p : peers_) total_peer_vram += p->room();
-    const uint64_t est_pin_vram = std::min<uint64_t>(160ull << 20, total_peer_vram / 768ull + (24ull << 20));
+    const uint64_t est_pin_vram = std::min<uint64_t>(320ull << 20, total_peer_vram / 384ull + (48ull << 20));
     platform::HostMemory hm;
     (void) platform::host_available_memory(hm);
     uint64_t all_exp_bytes = 0;

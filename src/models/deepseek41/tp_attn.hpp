@@ -196,6 +196,16 @@ private:
     static constexpr size_t kMaxWinPeerRs = 10;     // cap 40-layer peer_win_graphs_ to <=10 R values (~150 MiB/peer)
     uint64_t graph_tick_ = 0;
     std::vector<uint64_t> single_r_tick_;           // [R] last_used tick if any layer of peer_graphs_[*][*, R] is live
+    struct EagerPending {
+        int il = -1;
+        int R = 0;
+        float* q_dst = nullptr;
+        RopeTable rope{};
+        bool active = false;
+    };
+    EagerPending eager_pending_;
+    bool logged_eager_oom_ = false;
+    void enqueue_peer_layer(int r, int il, int R, float* d_q_dst_gpu0, const RopeTable& rope, cudaStream_t st) const;
     void evict_single_r(int R);
     void evict_win_r(int R);
     bool init_common(const std::vector<int>& devs, int n_layers, int max_rows, std::string& err);
