@@ -640,9 +640,17 @@ bool TpAttn::prepare_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, 
             err = std::string("tp_attn: peer window graph capture end failed: ") + cudaGetErrorString(ce);
             return false;
         }
-        const cudaError_t ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
+        cudaError_t ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
+        if (ci == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            for (int q = 1; q <= max_rows_; ++q)
+                if (q != R) evict_win_r(q);
+            ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
+        }
         cudaGraphDestroy(g);
         if (ci != cudaSuccess) {
+            if (ci == cudaErrorMemoryAllocation) (void) cudaGetLastError();
+            evict_win_r(R);
             err = std::string("tp_attn: peer window graph instantiate failed: ") + cudaGetErrorString(ci);
             return false;
         }

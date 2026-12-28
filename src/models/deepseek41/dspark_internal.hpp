@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace basalt::models::deepseek41 {
 
@@ -121,6 +122,7 @@ struct DsparkDrafter::Impl {
     cudaGraphExec_t g_body_b[kDsparkMaxBatchSlots + 1][kStages + 1] = {};
     cudaGraphExec_t g_head_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
     cudaGraphExec_t g_head_draw_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
+    std::unordered_set<const void*> no_graph;
 
     // pinned host staging
     float* h_feat = nullptr;     // [kInjectRows][feature floats]
@@ -189,6 +191,10 @@ struct DsparkDrafter::Impl {
     // Captures `body` into `exec` once, then launches the instance.
     template <class F>
     bool launch(cudaGraphExec_t& exec, F&& body, std::string& err) {
+        if (no_graph.count(&exec)) {
+            body();
+            return true;
+        }
         if (!exec) {
             if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                 err = "dspark: cannot begin a graph capture";
@@ -199,6 +205,14 @@ struct DsparkDrafter::Impl {
             const cudaError_t ce = cudaStreamEndCapture(st, &g);
             const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
             if (g) cudaGraphDestroy(g);
+            if (ci == cudaErrorMemoryAllocation) {
+                (void) cudaGetLastError();
+                if (no_graph.empty())
+                    basalt::log::warn("basalt deepseek41", "dspark: graph instantiate out of memory, running eager");
+                no_graph.insert(&exec);
+                body();
+                return true;
+            }
             if (ci != cudaSuccess) {
                 err = std::string("dspark: graph capture: ") + cudaGetErrorString(ci);
                 return false;

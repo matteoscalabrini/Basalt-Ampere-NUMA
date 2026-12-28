@@ -249,6 +249,20 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             cudaGraphExec_t texec = nullptr;
             const cudaError_t ci = cudaGraphInstantiateWithFlags(&texec, tg, 0);
             cudaGraphDestroy(tg);
+            if (ci == cudaErrorMemoryAllocation) {
+                (void) cudaGetLastError();
+                sc_->attn_warmed[R] |= warm_bit;
+                bool use_win = false;
+                if (!prepare_tp_attn(il, R, use_win, err, /*force_single=*/true) ||
+                    !launch_tp_attn(il, R, use_win, err))
+                    return false;
+                tp->enqueue_qb_rank0(il, R, xq2_, qpos, rope_[kind], q_, stream);
+                if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
+                    return failed("attention branch");
+                launch_mqa(stream);
+                tp->enqueue_out_rank0(il, R, xq_, out, stream);
+                return true;
+            }
             if (ci != cudaSuccess) return failed("tp_attn warm instantiate");
             bool use_win = false;
             if (!prepare_tp_attn(il, R, use_win, err, /*force_single=*/true) ||

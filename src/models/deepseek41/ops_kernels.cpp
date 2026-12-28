@@ -348,7 +348,11 @@ bool KernelOps::prepare_tp_attn(int il, int T, bool& use_win_out, std::string& e
                     }
                 }
             }
-            return tp->prepare_window(T, q_, rope_[0], rope_[1], g_.compress_ratio, err);
+            if (tp->prepare_window(T, q_, rope_[0], rope_[1], g_.compress_ratio, err)) return true;
+            if (err.find("out of memory") == std::string::npos) return false;
+            err.clear();
+            use_win_out = false;
+            sc_->tp_win_armed = false;
         }
         sc_->tp_win_armed = false;
     }

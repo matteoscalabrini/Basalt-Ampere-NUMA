@@ -19,6 +19,19 @@
 
 namespace basalt::core {
 
+namespace {
+uint64_t peer_ext_keep_room_bytes(uint64_t modules, bool post_start) {
+    static const int64_t env_mib = [] {
+        const char* e = std::getenv("BASALT_EXT_KEEP_MIB");
+        return (e && e[0]) ? std::atoll(e) : -1;
+    }();
+    if (env_mib >= 128) return (uint64_t) env_mib << 20;
+    const uint64_t want = post_start ? (512ull << 20)
+                                     : (modules >= (768ull << 20) ? (1024ull << 20) : (768ull << 20));
+    return modules >= (768ull << 20) ? want : std::min<uint64_t>(modules, want);
+}
+}  // namespace
+
 void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
     std::vector<int32_t>& r = recall_[(size_t) layer];
@@ -598,13 +611,7 @@ bool ExpertTier::plan_ext(std::string& err) {
     }
     const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
     const auto peer_ext_keep_room = [&](bool post_start) -> uint64_t {
-        static const int64_t env_mib = [] {
-            const char* e = std::getenv("BASALT_EXT_KEEP_MIB");
-            return (e && e[0]) ? std::atoll(e) : -1;
-        }();
-        if (env_mib >= 128) return (uint64_t) env_mib << 20;
-        const uint64_t want = post_start ? (448ull << 20) : (768ull << 20);
-        return std::min<uint64_t>(modules_, want);
+        return peer_ext_keep_room_bytes(modules_, post_start);
     };
     const auto uniform_blob_bytes = [&]() -> uint64_t {
         if (any_per_expert() || s_.layers.empty() || n_layers_ <= 0) return 0;
@@ -679,7 +686,8 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
         ext_total_plan_ = 0;
     } else {
         const bool peer_partial = (homes_.main == 0 && partial_lend() && !peers_.empty());
-        const uint64_t room = (peer_partial ? 0ull : reserve_) + (token_ > 0 ? (peer_partial ? (448ull << 20) : 0ull) : modules_);
+        const uint64_t room = (peer_partial ? 0ull : reserve_) +
+                              (peer_partial ? peer_ext_keep_room_bytes(modules_, token_ > 0) : (token_ > 0 ? 0ull : modules_));
         const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
@@ -708,13 +716,7 @@ void ExpertTier::grow_start() {
     std::vector<int64_t> ext_counts;
     const bool peer_frac = (homes_.main == 0 && partial_lend() && !peers_.empty() && !any_per_expert() && ext_total_plan_ > 0);
     if (peer_frac) {
-        static const int64_t env_mib = [] {
-            const char* e = std::getenv("BASALT_EXT_KEEP_MIB");
-            return (e && e[0]) ? std::atoll(e) : -1;
-        }();
-        const uint64_t want_keep = env_mib >= 128 ? ((uint64_t) env_mib << 20)
-                                                  : (token_ > 0 ? (448ull << 20) : (768ull << 20));
-        const uint64_t keep_room = std::min<uint64_t>(modules_, want_keep);
+        const uint64_t keep_room = peer_ext_keep_room_bytes(modules_, token_ > 0);
         int64_t tot = ext_total_plan_;
         uint64_t free_b = 0, total_b = 0;
         std::string why;

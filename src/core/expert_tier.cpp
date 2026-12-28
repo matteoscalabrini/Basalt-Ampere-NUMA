@@ -680,6 +680,24 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
     return ok;
 }
 
+// Estimated per-peer GPU MMU page-table VRAM overhead (~1.1-1.3 MiB/GiB) when peer shadow RAM is active.
+uint64_t ExpertTier::peer_shadow_pin_vram() const {
+    if (peers_.empty() || any_per_expert() || s_.resident_budget != 0 || s_.diag_tier_ram >= 0) return 0;
+    const char* ps_env = std::getenv("BASALT_PEER_SHADOW_RAM");
+    const bool force_off = ps_env && ps_env[0] == '0';
+    const bool force_on = ps_env && ps_env[0] == '1';
+    if (force_off) return 0;
+    uint64_t total_peer_vram = 0;
+    for (const auto& p : peers_) total_peer_vram += p->room();
+    const uint64_t est_pin_vram = std::min<uint64_t>(160ull << 20, total_peer_vram / 768ull + (24ull << 20));
+    platform::HostMemory hm;
+    (void) platform::host_available_memory(hm);
+    uint64_t all_exp_bytes = 0;
+    for (const auto& el : s_.layers) all_exp_bytes += el.blob_bytes * (uint64_t) n_expert_;
+    const uint64_t need_host = all_exp_bytes * (platform::numa_shard_enabled() ? 2ull : 1ull) + (96ull << 30);
+    return (force_on || hm.available > need_host) ? est_pin_vram : 0;
+}
+
 // Every card is open with its share's buffers, so its room is what its slots will get.
 uint64_t ExpertTier::peer_room(size_t card) const { return peers_[card - 1]->room(); }
 
@@ -696,10 +714,12 @@ model::PeerSpec ExpertTier::peer_spec() const {
         for (size_t c = 1; c < peers_.size(); ++c) min_room = std::min(min_room, peers_[c]->room());
         prefill_keep = peer_prefill_keep(min_room);
     }
-    s.reserve = ((uint64_t) std::max(s_.peer_reserve_mib, 0) << 20) + prefill_keep;
+    const uint64_t shadow_pin_vram = peer_shadow_pin_vram();
+    s.reserve = ((uint64_t) std::max(s_.peer_reserve_mib, 0) << 20) + prefill_keep + shadow_pin_vram;
     if (!s_.peer_reserves_mib.empty()) {
         s.reserves.reserve(peers_.size());
-        for (size_t c = 0; c < peers_.size(); ++c) s.reserves.push_back(((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep);
+        for (size_t c = 0; c < peers_.size(); ++c)
+            s.reserves.push_back(((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep + shadow_pin_vram);
     }
     s.main_holds_all = main_homes_ >= n_expert_;
     return s;
@@ -738,8 +758,9 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
         }
         int sum_per = 0;
         for (int k : per) sum_per += k;
+        const uint64_t shadow_pin_vram = peer_shadow_pin_vram();
         for (size_t c = 0; c < per.size() && all_unit > 0 && sum_per < n_expert_; ++c) {
-            const uint64_t rsv = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep;
+            const uint64_t rsv = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep + shadow_pin_vram;
             const uint64_t rm = peer_room(c + 1);
             const int fit = rm > rsv ? (int) ((rm - rsv) / all_unit) : 0;
             if (fit > per[c]) {

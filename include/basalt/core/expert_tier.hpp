@@ -762,6 +762,7 @@ private:
     std::vector<uint64_t> peer_init_room_;                    ///< [card] free peer VRAM before open_slots
     bool peer_compact_ = false;                               ///< true when peer slots use exact v8 per-expert sizes
     bool peer_shadow_ram_ = false;                            ///< true when peer homes keep permanent RAM+NUMA shadows
+    uint64_t peer_shadow_pin_vram() const;                    ///< estimated per-peer GPU MMU VRAM overhead for peer shadows
     uint64_t peer_prefill_keep(uint64_t room) const {
         if (s_.peer_prefill_reserve_bytes == 0) return 0;
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);

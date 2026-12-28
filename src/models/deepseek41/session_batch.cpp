@@ -237,6 +237,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
     const int32_t* wpos[2] = {nullptr, nullptr};
+    std::vector<uint8_t> eng_launched(en.layers.size(), 0);
     for (int il = il_lo; il < il_hi; ++il) {
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
         if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
@@ -258,12 +259,19 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (!gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
             EngramArgs ea;
             ea.n_embd = (int) n;
+            if (eng_launched[k]) {
+                DS_CUDA(cudaStreamWaitEvent(stream_, eng_ev_[k], 0));
+            } else {
+                for (int i = 0; i < v.n; ++i) {
+                    Session* s = seg(i);
+                    if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
+                    if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, (int) card), s->eq8_on(k, (int) card),
+                                             s->ekv_on(k, (int) card)))
+                        return fail("layer " + std::to_string(il) + " has no Engram tensors");
+                }
+            }
             for (int i = 0; i < v.n; ++i) {
                 Session* s = seg(i);
-                if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
-                if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, (int) card), s->eq8_on(k, (int) card),
-                                         s->ekv_on(k, (int) card)))
-                    return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
             }
         }
@@ -358,6 +366,25 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 DS_CUDA(cudaEventRecord(s->feat_ev_on(drafter_card_), stream_));
                 s->staged_ = drafter_->stage(s->dwin_, v.reqs[v.n - 1].pos, rows(v.n - 1), s->dfeat_on(drafter_card_), s->feat_ev_on(drafter_card_), se);
                 if (!se.empty()) return fail(se);
+            }
+        }
+        // 1-layer-ahead Engram overlap: run next layer's Engram projection on eng_st_ concurrently with this layer's MoE.
+        if (il + 1 < il_hi && (size_t) m_.card_of(il + 1) == card && engram_ahead(il + 1)) {
+            for (size_t k = 0; k < en.layers.size(); ++k) {
+                if (en.layers[k] != il + 1) continue;
+                for (int i = 0; i < v.n; ++i) {
+                    if (!seg(i)->engram_rows_of(k, rows(i), err)) return fail(err);
+                }
+                DS_CUDA(cudaEventRecord(eng_go_, stream_));
+                DS_CUDA(cudaStreamWaitEvent(eng_st_, eng_go_, 0));
+                for (int i = 0; i < v.n; ++i) {
+                    Session* s = seg(i);
+                    if (!s->engram_project_of(il + 1, rows(i), eng_st_, s->erow_d_on(k, (int) card),
+                                              s->eq8_on(k, (int) card), s->ekv_on(k, (int) card)))
+                        return fail("layer " + std::to_string(il + 1) + " has no Engram tensors");
+                }
+                DS_CUDA(cudaEventRecord(eng_ev_[k], eng_st_));
+                eng_launched[k] = 1;
             }
         }
         if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
