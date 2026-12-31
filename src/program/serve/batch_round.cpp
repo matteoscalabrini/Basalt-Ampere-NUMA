@@ -259,16 +259,25 @@ bool Runtime::batch_round() {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
+            bool any_sampled = false;
             for (int i = 0; i < n_local; ++i) {
-                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                const int b = slots_in[(size_t) i];
+                const BSlot& sl = bs[(size_t) b];
+                const auto& sp = slot_sampling[(size_t) b];
+                const bool sampled = !(sp.greedy || sp.temperature <= 0.0f);
+                if (sampled) any_sampled = true;
                 double all = 1.0;
                 for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
                 if (sl.sfx && most >= 2) {
                     int32_t sbuf[basalt::spec::DraftPolicy::kMaxT];
                     const int sk = sl.sfx->propose(most - 1, sbuf);
                     const int sm = sl.sfx->last_match();
+                    const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
+                    const bool allow_override = sm >= basalt::spec::SuffixDrafter::LONG_ORDER &&
+                                                (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
                     if (sk > (int) joint[(size_t) i].size() &&
-                        (sl.n_dr == 0 || sbuf[0] == sl.dr[0] || sm >= basalt::spec::SuffixDrafter::LONG_ORDER)) {
+                        basalt::spec::SuffixDrafter::lookup_adopt_allowed(
+                            sl.n_dr, sbuf[0], sl.n_dr > 0 ? sl.dr[0] : -1, allow_override, sampled)) {
                         const double q = bpolicy->lookup_rate(sm);
                         std::vector<double> sj;
                         sj.reserve((size_t) sk);
@@ -278,7 +287,7 @@ bool Runtime::batch_round() {
                     }
                 }
             }
-            const std::vector<int> share = dcost.shares(joint, most, cap);
+            const std::vector<int> share = dcost.shares(joint, most, cap, any_sampled);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;

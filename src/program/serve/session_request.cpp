@@ -9,6 +9,7 @@ void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
     forced_ = 0;
     n_draft_ = 0;
+    n_draft_neural_ = 0;
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
@@ -34,7 +35,9 @@ void SessionRequest::decode_stats_begin() {
 int SessionRequest::draft_window() {
     if (n_draft_ > 0 && conf_[0] > 1.5f)
         return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
-    const int T = rt_.policy->window(conf_.data(), n_draft_);
+    const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
+    const int T = sampled_req ? rt_.policy->window_with_tail(conf_.data(), n_draft_neural_, n_draft_)
+                              : rt_.policy->window(conf_.data(), n_draft_);
     return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
 }
 
@@ -53,11 +56,14 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (most < 2) return;
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
+    const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
-    if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
+    if (k <= 0 || !basalt::spec::SuffixDrafter::lookup_adopt_allowed(
+                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) return;
+    const int neural_n = sampled_req ? std::min(n_draft_neural_, n_draft_) : n_draft_;
     const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
-                                                    : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+                                                       : rt_.policy->choose_window(conf_.data(), neural_n, k, sfx_match, sampled_req);
     if (pk.lookup) {
         T = std::min(pk.t, most);
         from_sfx = true;

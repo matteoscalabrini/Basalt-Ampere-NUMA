@@ -438,7 +438,9 @@ public:
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// rounds_: the calls so far, for the exploration rounds before the fit holds.
-    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap) {
+    /// When `causal` is true (any slot in the round is sampled), stops at the first marginal row that does not
+    /// improve tokens per ms so later drafts never rescue earlier ones.
+    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap, bool causal = false) {
         const int n = (int) joint.size();
         std::vector<int> out((size_t) n, 1);
         ++rounds_;
@@ -459,6 +461,8 @@ public:
                 if (v > best) {
                     best = v;
                     take = m;
+                } else if (causal) {
+                    break;
                 }
             }
         }

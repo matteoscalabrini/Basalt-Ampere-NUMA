@@ -32,6 +32,16 @@ public:
     /// test against LONG_ORDER cannot pass in a window of 8 or narrower: the narrowest window that can is 9.
     static constexpr int fill_tokens(int window) { return window - 1 < LONG_ORDER ? window - 1 : LONG_ORDER; }
 
+    /// Whether a lookup proposal may replace neural drafts when `allow_override` is false.
+    /// Under sampling, conditioning adoption on `lookup0 == draft0` changes whether row 0 uses the p/q check
+    /// or a direct draw from p, biasing the marginal away from `lookup0`.
+    static constexpr bool lookup_adopt_allowed(int n_draft, int32_t lookup0, int32_t draft0,
+                                               bool allow_override, bool sampled) noexcept {
+        if (n_draft <= 0 || allow_override) return true;
+        if (sampled) return false;
+        return lookup0 == draft0;
+    }
+
     /// Whether a lookup proposal may replace this round's drafter launch: a long match behind the tail, proposals that
     /// fill the window (fill_tokens), and a policy that trusts the lookup. A request whose grammar is on never skips:
     /// the grammar may prune every lookup proposal, and the launch is what leaves the neural drafts behind them.
