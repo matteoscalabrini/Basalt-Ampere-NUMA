@@ -231,6 +231,7 @@ private:
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    [[noreturn]] void fail_copy(cudaError_t e, const char* what);
 };
 
 }  // namespace basalt::models::mistral5

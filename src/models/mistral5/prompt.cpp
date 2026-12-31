@@ -6,6 +6,8 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -21,6 +23,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -487,8 +490,9 @@ void PromptPath::issue_peer_slice(int c, int gi) {
             batch_dst_.push_back(to);
             batch_src_.push_back(x.host);
             batch_len_.push_back(x.bytes);
-        } else {
-            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, pf.copy_st);
+        } else if (const cudaError_t e = cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, pf.copy_st);
+                   e != cudaSuccess) {
+            fail_copy(e, "peer pageable expert weights");
         }
     }
     flush_copies(cudaMemcpyHostToDevice, pf.copy_st);
@@ -908,6 +912,11 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     began_ = aged_ = false;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
+    for (PeerPrefill& pf : peer_pf_) {
+        const core::OnDevice there(pf.device);
+        if (pf.copy_st) (void) cudaStreamSynchronize(pf.copy_st);
+        if (pf.st) (void) cudaStreamSynchronize(pf.st);
+    }
     free_all();
     if (used_) {
         basalt::log::info("basalt mistral5", "prompt experts: %lld used, %lld copied, %lld from file",
@@ -982,8 +991,9 @@ void PromptPath::issue_list(const std::vector<Staged>& list, int b) {
             batch_dst_.push_back(to);
             batch_src_.push_back(x.host);
             batch_len_.push_back(x.bytes);
-        } else {
-            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+        } else if (const cudaError_t e = cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+                   e != cudaSuccess) {
+            fail_copy(e, "pageable expert weights");
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
@@ -1017,12 +1027,55 @@ void PromptPath::issue_slice(int gi) { issue_list(slice_ram_[(size_t) gi], gi & 
 // The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call
 // each, which leaves the launches of the kernels behind it waiting. Where the runtime has no batched copy, or refuses the list,
 // they go one by one, and so from then on in that direction. The bytes and where they land are the same either way.
+[[noreturn]] void PromptPath::fail_copy(cudaError_t e, const char* what) {
+    (void) cudaGetLastError();
+    batch_dst_.clear();
+    batch_src_.clear();
+    batch_len_.clear();
+    // Drain every in-flight prompt copy stream across main, bounced peers, and peer rings before cleanup can free
+    // staging or lender memory.
+    const auto join = [](cudaStream_t stream) {
+        if (!stream) return true;
+        if (cudaStreamSynchronize(stream) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        return cudaDeviceSynchronize() == cudaSuccess;
+    };
+    const auto on_dev = [](int dev) {
+        if (cudaSetDevice(dev) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        return false;
+    };
+    bool drained = on_dev(m_.device()) && join(copy_);
+    if (drained && m_.tier()) {
+        const auto& peers = m_.tier()->peers();
+        for (size_t card = 0; drained && card < bounce_.st.size() && card < peers.size(); ++card) {
+            if (!bounce_.st[card]) continue;
+            drained = on_dev(peers[card]->device()) && join(bounce_.st[card]);
+        }
+    }
+    for (size_t c = 0; drained && c < peer_pf_.size(); ++c) {
+        drained = on_dev(peer_pf_[c].device) && join(peer_pf_[c].copy_st) && join(peer_pf_[c].st);
+    }
+    (void) cudaSetDevice(m_.device());
+    if (!drained) {
+        basalt::log::error("basalt mistral5", "cannot drain prompt transfers after %s failed: %s", what,
+                           cudaGetErrorString(e));
+        core::end_engine(1);
+    }
+    throw std::runtime_error(std::string("mistral5 prompt: cannot copy ") + what + ": " + cudaGetErrorString(e));
+}
+
 void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
     if (batch_dst_.empty()) return;
     bool& ok = batch_ok_[kind == cudaMemcpyDeviceToHost ? 0 : kind == cudaMemcpyHostToDevice ? 1 : 2];
     if (!(ok && core::memcpy_batch_async(batch_dst_, batch_src_, batch_len_, st))) {
         ok = false;
-        for (size_t i = 0; i < batch_dst_.size(); ++i) cudaMemcpyAsync(batch_dst_[i], batch_src_[i], batch_len_[i], kind, st);
+        for (size_t i = 0; i < batch_dst_.size(); ++i) {
+            if (const cudaError_t e = cudaMemcpyAsync(batch_dst_[i], batch_src_[i], batch_len_[i], kind, st);
+                e != cudaSuccess) {
+                fail_copy(e, "prompt expert weights");
+            }
+        }
     }
     batch_dst_.clear();
     batch_src_.clear();

@@ -68,6 +68,24 @@ void ExpertTier::land(int layer) {
     finish_bulk();
     if (tier_failed_) return;
     issue(layer, 0);
+    if (tier_failed_) return;
+    // Wait for every affected copy before publishing any ownership: after a failed wait, land_all() drains without applying.
+    for (const Pending& p : pending_) {
+        if (p.layer != layer) continue;
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
+            (void) cudaGetLastError();
+            tier_failed_ = true;
+            return;
+        }
+    }
+    for (const PeerMove& m : peer_moves_) {
+        std::string err;
+        if (m.layer != layer || peers_[(size_t) m.card]->read_until(m.in_mark, err)) continue;
+        basalt::log::error(s_.area.c_str(), "tier land layer %d second card %d: %s", layer, m.card, err.c_str());
+        tier_failed_ = true;
+        return;
+    }
     size_t keep = 0;
     for (size_t i = 0; i < pending_.size(); ++i) {
         const Pending p = pending_[i];
@@ -75,13 +93,10 @@ void ExpertTier::land(int layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
-            basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
         apply(p);
     }
     pending_.resize(keep);
     if (peer_moves_.empty()) return;
-    std::string err;
     keep = 0;
     for (size_t i = 0; i < peer_moves_.size(); ++i) {
         const PeerMove m = peer_moves_[i];
@@ -89,7 +104,6 @@ void ExpertTier::land(int layer) {
             peer_moves_[keep++] = m;
             continue;
         }
-        peers_[(size_t) m.card]->read_until(m.in_mark, err);
         apply(m);
     }
     peer_moves_.resize(keep);
@@ -97,19 +111,50 @@ void ExpertTier::land(int layer) {
 
 void ExpertTier::land_all() {
     finish_bulk();
-    issue(-1, kAllPieces);
+    if (!tier_failed_) issue(-1, kAllPieces);
+    bool ok = !tier_failed_;
     for (const Pending& p : pending_) {
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier land_all layer %d sync: %s", p.layer, cudaGetErrorString(ce));
-        apply(p);
+            (void) cudaGetLastError();
+            ok = false;
+            tier_failed_ = true;
+        }
+    }
+    if (!peer_moves_.empty()) {
+        std::string err;
+        for (const auto& p : peers_) {
+            if (!p->read_wait(err)) {
+                basalt::log::error(s_.area.c_str(), "tier land_all second card: %s", err.c_str());
+                ok = false;
+                tier_failed_ = true;
+            }
+        }
+    }
+    if (ok) {
+        for (const Pending& p : pending_) apply(p);
+        for (const PeerMove& m : peer_moves_) apply(m);
+    } else {
+        // Release claimed resources without publishing any unverified or failed transfer.
+        for (const Pending& p : pending_) {
+            if (p.slot >= 0 && (size_t) p.slot < busy_.size()) busy_[(size_t) p.slot] = 0;
+            if (p.out >= 0 && p.place >= 0 && p.layer >= 0 && (size_t) p.layer < spare_.size() &&
+                spare_[(size_t) p.layer] < 0)
+                spare_[(size_t) p.layer] = p.place;
+            free_events_.push_back(p.event);
+        }
+        for (const Queued& q : queue_) {
+            if (q.p.slot >= 0 && (size_t) q.p.slot < busy_.size()) busy_[(size_t) q.p.slot] = 0;
+            if (q.p.out >= 0 && q.p.place >= 0 && q.p.layer >= 0 && (size_t) q.p.layer < spare_.size() &&
+                spare_[(size_t) q.p.layer] < 0)
+                spare_[(size_t) q.p.layer] = q.p.place;
+            free_events_.push_back(q.p.event);
+        }
+        queue_.clear();
     }
     pending_.clear();
-    claims_ = 0;
-    if (peer_moves_.empty()) return;
-    std::string err;
-    for (const auto& p : peers_) p->read_wait(err);
-    for (const PeerMove& m : peer_moves_) apply(m);
     peer_moves_.clear();
+    claims_ = 0;
 }
 
 void ExpertTier::settle() {
@@ -544,6 +589,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
 }
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later) {
+    if (tier_failed_) return -1;
     if (claims_ >= claim_cap_ || free_events_.empty()) {
         ++dropped_;
         return -1;
@@ -563,10 +609,11 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : slot_stride;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     int32_t place = -1;
+    cudaError_t ce = cudaSuccess;
     const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) {
         const uint64_t piece = whole ? len : core::policy::kPieceBytes;
-        for (uint64_t off = 0; off < len; off += piece)
-            cudaMemcpyAsync(to + off, from + off, std::min(piece, len - off), kind, stream);
+        for (uint64_t off = 0; off < len && ce == cudaSuccess; off += piece)
+            ce = cudaMemcpyAsync(to + off, from + off, std::min(piece, len - off), kind, stream);
     };
     if (home) {   // the home's bytes first: the stream keeps the order
         place = spare_[(size_t) layer];
@@ -584,50 +631,76 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     }
     if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
     pieces(dst, src, bytes, cudaMemcpyHostToDevice);
-    cudaEventRecord(events_[(size_t) ev], stream);
+    if (ce == cudaSuccess) ce = cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
-    return slot;
+    if (ce == cudaSuccess) return slot;
+    // Refused: keep the expert on CPU; land_all() frees the claim without publishing it.
+    basalt::log::error(s_.area.c_str(), "tier claim layer %d expert %d: %s", layer, e, cudaGetErrorString(ce));
+    (void) cudaGetLastError();
+    tier_failed_ = true;
+    return -1;
 }
 
 void ExpertTier::mark_gap(cudaStream_t main) {
     bool left = !queue_.empty();
     for (const PeerMove& m : peer_moves_) left = left || m.in_off < m.in_bytes;
-    gap_marked_ = left && cudaEventRecord(gap_ev_, main) == cudaSuccess;
+    gap_marked_ = false;
+    if (!left || tier_failed_) return;
+    // Without the mark the copies could overwrite slots the window still reads: fail the tier instead.
+    if (const cudaError_t ce = cudaEventRecord(gap_ev_, main); ce != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "tier gap mark: %s", cudaGetErrorString(ce));
+        (void) cudaGetLastError();
+        tier_failed_ = true;
+        return;
+    }
+    gap_marked_ = true;
 }
 
 void ExpertTier::issue_peer(int layer, int pieces) {
+    if (tier_failed_) return;
     const uint64_t P = core::policy::kPieceBytes;
+    const auto fail = [&](const PeerMove& m, const char* op, cudaError_t ce) {
+        if (ce == cudaSuccess) return false;
+        basalt::log::error(s_.area.c_str(), "tier issue second card %d %s: %s", m.card, op, cudaGetErrorString(ce));
+        tier_failed_ = true;
+        return true;
+    };
     // Coalesce contiguous D2H (slot_out) and H2D (slot_in) pieces into one cudaMemcpyAsync per phase per budget,
     // matching GPU 0's drain() and cutting per-move CUDA calls by up to 18x.
     const auto drain_peer = [&](PeerMove& m, int budget) {
         int used = 0;
-        if (m.out_off < m.out_bytes && budget > 0) {
+        core::PeerExperts& p = *peers_[(size_t) m.card];
+        if (!tier_failed_ && m.out_off < m.out_bytes && budget > 0) {
             const uint64_t left = m.out_bytes - m.out_off;
             const int n = (int) std::min<uint64_t>((left + P - 1) / P, (uint64_t) budget);
             const uint64_t len = std::min<uint64_t>((uint64_t) n * P, left);
-            peers_[(size_t) m.card]->slot_out(m.slot, m.to, m.out_off, len);
+            if (fail(m, "slot out", p.slot_out(m.slot, m.to, m.out_off, len))) return used;
             m.out_off += len;
             used += n;
             budget -= n;
         }
-        if (m.out_off >= m.out_bytes && m.in_off < m.in_bytes && budget > 0) {
+        if (!tier_failed_ && m.out_off >= m.out_bytes && m.in_off < m.in_bytes && budget > 0) {
             const uint64_t left = m.in_bytes - m.in_off;
             const int n = (int) std::min<uint64_t>((left + P - 1) / P, (uint64_t) budget);
             const uint64_t len = std::min<uint64_t>((uint64_t) n * P, left);
-            peers_[(size_t) m.card]->slot_in(m.slot, m.from, m.in_off, len);
+            if (fail(m, "slot in", p.slot_in(m.slot, m.from, m.in_off, len))) return used;
             m.in_off += len;
-            if (m.in_off >= m.in_bytes) m.in_mark = peers_[(size_t) m.card]->mark_in();   // that card's own mark
+            if (m.in_off >= m.in_bytes) (void) fail(m, "mark", p.mark_in(m.in_mark));   // that card's own mark
             used += n;
         }
         return used;
     };
-    for (PeerMove& m : peer_moves_)
+    for (PeerMove& m : peer_moves_) {
+        if (tier_failed_) return;
         if (m.layer == layer && m.in_off < m.in_bytes)
             (void) drain_peer(m, std::numeric_limits<int>::max());
-    if (pieces <= 0) return;
+    }
+    if (pieces <= 0 || tier_failed_) return;
     if (pieces == kAllPieces) {
-        for (PeerMove& m : peer_moves_)
+        for (PeerMove& m : peer_moves_) {
+            if (tier_failed_) return;
             if (m.in_off < m.in_bytes) (void) drain_peer(m, std::numeric_limits<int>::max());
+        }
         return;
     }
     // Per-peer piece budget: each peer GPU owns an independent PCIe link, so all peers advance concurrently.
@@ -635,6 +708,7 @@ void ExpertTier::issue_peer(int layer, int pieces) {
     const size_t nc = std::min<size_t>(peers_.size(), card_budget.size());
     for (size_t c = 0; c < nc; ++c) card_budget[c] = pieces;
     for (PeerMove& m : peer_moves_) {
+        if (tier_failed_) return;
         if (m.in_off >= m.in_bytes) continue;
         const size_t c = (size_t) m.card;
         if (c < nc && card_budget[c] > 0) card_budget[c] -= drain_peer(m, card_budget[c]);
@@ -642,15 +716,32 @@ void ExpertTier::issue_peer(int layer, int pieces) {
 }
 
 void ExpertTier::issue(int layer, int pieces) {
+    if (tier_failed_) {
+        gap_marked_ = false;
+        return;
+    }
+    const auto fail_cuda = [&](const char* op, cudaError_t ce) {
+        if (ce == cudaSuccess) return false;
+        basalt::log::error(s_.area.c_str(), "tier issue %s: %s", op, cudaGetErrorString(ce));
+        (void) cudaGetLastError();
+        tier_failed_ = true;
+        return true;
+    };
     if (gap_marked_) {
         if (!queue_.empty()) {
-            cudaStreamWaitEvent(copy_stream_, gap_ev_, 0);
-            cudaStreamWaitEvent(out_stream_, gap_ev_, 0);
+            if (fail_cuda("gap wait copy", cudaStreamWaitEvent(copy_stream_, gap_ev_, 0)) ||
+                fail_cuda("gap wait out", cudaStreamWaitEvent(out_stream_, gap_ev_, 0))) {
+                gap_marked_ = false;
+                return;
+            }
         }
         for (size_t c = 0; c < peers_.size(); ++c)   // only cards with unissued peer copy bytes wait for the gap
             for (const PeerMove& m : peer_moves_)
                 if (m.card == (int) c && m.in_off < m.in_bytes) {
-                    peers_[c]->copies_after(gap_ev_);
+                    if (fail_cuda("gap wait second card", peers_[c]->copies_after(gap_ev_))) {
+                        gap_marked_ = false;
+                        return;
+                    }
                     break;
                 }
     }
@@ -665,6 +756,7 @@ void ExpertTier::issue(int layer, int pieces) {
                                  ? peer_gap_env
                                  : (peer_shadow_ram_ ? std::max(core::policy::kPeerGapPieces, 6) : core::policy::kPeerGapPieces);
         issue_peer(layer, pieces == kAllPieces ? pieces : std::min(pieces, peer_cap));
+        if (tier_failed_) return;
     }
     if (queue_.empty()) return;
     const uint64_t P = core::policy::kPieceBytes;
@@ -672,42 +764,49 @@ void ExpertTier::issue(int layer, int pieces) {
     // bus fetch, a window's rows, the drafter's result) would wait for every piece queued before it. A small operation
     // between two pieces lets it go first, after one piece at most. The home's bytes go out on a stream of their own, so
     // the pieces in do not wait for them, nor they for the copies in.
-    const auto out = [&](Queued& q) {   // the home q replaces, out to RAM, and the event behind it
-        if (!q.home_to || q.home_off >= q.home_bytes) return;
-        cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, q.home_bytes - q.home_off, cudaMemcpyDeviceToHost, out_stream_);
-        cudaMemsetAsync(q.dst + q.home_off, 0, 4, out_stream_);   // out already; the pieces in overwrite it
+    const auto out = [&](Queued& q) -> bool {   // the home q replaces, out to RAM, and the event behind it
+        if (!q.home_to || q.home_off >= q.home_bytes) return true;
+        if (fail_cuda("home out copy", cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off,
+                                                       q.home_bytes - q.home_off, cudaMemcpyDeviceToHost, out_stream_)) ||
+            fail_cuda("home out mark", cudaMemsetAsync(q.dst + q.home_off, 0, 4, out_stream_)) ||
+            fail_cuda("home out event", cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_))) {
+            return false;
+        }
         q.home_off = q.home_bytes;
-        cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_);
+        return true;
     };
     // One copy per run of a promotion's pieces, so the bytes reach the slot in the same order and the same total, in one
     // transfer: a whole 12.58 MB expert goes over the bus faster than thirteen 1 MB pieces, and each piece was a call
     // and a 4-byte memset of its own. `budget` is the pieces this call may issue (the window's gap or all of them).
     const auto drain = [&](Queued& q, int budget) {
-        if (q.off >= q.bytes || budget <= 0) return 0;
+        if (tier_failed_ || q.off >= q.bytes || budget <= 0) return 0;
         if (q.home_to && q.off == 0) {
-            out(q);
-            cudaStreamWaitEvent(copy_stream_, out_events_[(size_t) q.p.event], 0);
+            if (!out(q) || fail_cuda("home out wait", cudaStreamWaitEvent(copy_stream_, out_events_[(size_t) q.p.event], 0)))
+                return 0;
         }
         const uint64_t left = q.bytes - q.off;
         const int n = (int) std::min<uint64_t>((left + P - 1) / P, (uint64_t) budget);
         const uint64_t len = std::min<uint64_t>((uint64_t) n * P, left);
-        if (q.off == 0) cudaMemsetAsync(q.dst, 0, 4, copy_stream_);   // the copy overwrites it
-        cudaMemcpyAsync(q.dst + q.off, q.src + q.off, len, cudaMemcpyHostToDevice, copy_stream_);
+        if (q.off == 0 && fail_cuda("copy mark", cudaMemsetAsync(q.dst, 0, 4, copy_stream_))) return 0;
+        if (fail_cuda("copy in", cudaMemcpyAsync(q.dst + q.off, q.src + q.off, len, cudaMemcpyHostToDevice, copy_stream_)))
+            return 0;
         q.off += len;
         if (q.off >= q.bytes) {
-            cudaEventRecord(events_[(size_t) q.p.event], copy_stream_);
+            if (fail_cuda("copy event", cudaEventRecord(events_[(size_t) q.p.event], copy_stream_))) return n;
             pending_.push_back(q.p);
         }
         return n;
     };
     // the layer's own copies whole: its lookup is next
-    for (Queued& q : queue_)
-        if (q.p.layer == layer) drain(q, std::numeric_limits<int>::max());
-    for (size_t i = 0; i < queue_.size() && pieces > 0; ++i) {
+    for (Queued& q : queue_) {
+        if (tier_failed_) break;
+        if (q.p.layer == layer) (void) drain(q, std::numeric_limits<int>::max());
+    }
+    for (size_t i = 0; i < queue_.size() && pieces > 0 && !tier_failed_; ++i) {
         if (queue_[i].off < queue_[i].bytes)   // the next home goes out while this promotion comes in
             for (size_t j = i + 1; j < queue_.size(); ++j)
                 if (queue_[j].home_to && queue_[j].off == 0) {
-                    out(queue_[j]);
+                    (void) out(queue_[j]);
                     break;
                 }
         pieces -= drain(queue_[i], pieces);
@@ -718,6 +817,10 @@ void ExpertTier::issue(int layer, int pieces) {
 }
 
 void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
+    if (tier_failed_) {
+        gap_marked_ = false;
+        return;
+    }
     bool main = false, far = false;
     for (const Queued& q : queue_) main = main || q.p.layer == layer;
     for (const PeerMove& m : peer_moves_) far = far || (m.layer == layer && m.in_off < m.in_bytes);
@@ -727,16 +830,27 @@ void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
         // Wait on the host so the peer can finish the visits the merge needs before issuing H2D refills.
         if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier peer merge layer %d sync: %s", layer, cudaGetErrorString(ce));
+            (void) cudaGetLastError();
             tier_failed_ = true;
             return;
         }
     } else {
-        cudaStreamWaitEvent(copy_stream_, ev, 0);
-        cudaStreamWaitEvent(out_stream_, ev, 0);
+        if (const cudaError_t ce = cudaStreamWaitEvent(copy_stream_, ev, 0); ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier merge wait copy layer %d: %s", layer, cudaGetErrorString(ce));
+            (void) cudaGetLastError();
+            tier_failed_ = true;
+            return;
+        }
+        if (const cudaError_t ce = cudaStreamWaitEvent(out_stream_, ev, 0); ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier merge wait out layer %d: %s", layer, cudaGetErrorString(ce));
+            (void) cudaGetLastError();
+            tier_failed_ = true;
+            return;
+        }
     }
     gap_marked_ = false;
     if (far) issue_peer(layer, 0);
-    if (!main) return;
+    if (!main || tier_failed_) return;
     issue(layer, 0);
 }
 
@@ -753,7 +867,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     // with the RAM tier caching the file the bus stays with the reads and the promotions
-    if (s_.diag_tier_frozen || reads_.is_open()) return 0;
+    if (tier_failed_ || s_.diag_tier_frozen || reads_.is_open()) return 0;
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
@@ -837,7 +951,15 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const int bank = fetch_scratch_bank_;
     uint64_t scratch_off = 0;
     bool waited_scratch = false;
-    for (int idx = 0; idx < n_ord && left > 0; ++idx) {
+    // After a refused submission the rest of the layer's misses stay on the CPU.
+    const auto refused = [&](const char* op, cudaError_t ce) {
+        if (ce == cudaSuccess) return false;
+        basalt::log::error(s_.area.c_str(), "tier fetch layer %d %s: %s", layer, op, cudaGetErrorString(ce));
+        (void) cudaGetLastError();
+        tier_failed_ = true;
+        return true;
+    };
+    for (int idx = 0; idx < n_ord && left > 0 && !tier_failed_; ++idx) {
         const int i = order[idx];
         --left;
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
@@ -848,7 +970,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         if (far > 0 && pc->scratch_fits(e_bytes)) {
             if (admit) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
-                if (slot < 0 && !use_scratch) continue;
+                if (tier_failed_ || (slot < 0 && !use_scratch)) continue;
             }
             lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes);
             if (!lk.peer[i]) continue;
@@ -861,16 +983,17 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 lk.dev[i] = slot_ptr(slot);
                 lk.host[i] = nullptr;
                 ++started;
-            } else if (use_scratch) {
+            } else if (use_scratch && !tier_failed_) {
                 const uint64_t aligned = (e_bytes + 255ull) & ~uint64_t(255u);
                 if (scratch_off + aligned > fetch_scratch_bank_bytes_) continue;
                 if (!waited_scratch && fetch_scratch_released_[bank]) {
-                    cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
+                    if (refused("scratch wait", cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0))) continue;
                     fetch_scratch_released_[bank] = false;
                     waited_scratch = true;
                 }
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
-                cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
+                if (refused("scratch copy", cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_)))
+                    continue;
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;
@@ -885,9 +1008,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     }
     fetch_scratch_used_ = scratch_off > 0;
     if (started) {
-        cudaEventRecord(fetch_ev_, fetch_stream_);
-        (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
-        cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
+        // Without the event await_fetch() would pass a stale one: wait for the copies here instead.
+        if (refused("event", cudaEventRecord(fetch_ev_, fetch_stream_))) {
+            (void) cudaStreamSynchronize(fetch_stream_);
+        } else {
+            (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
+            (void) refused("copy wait", cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0));
+        }
     }
     if (started > 0 || far_started > 0) {
         fetch_main_ = started > 0;
@@ -897,21 +1024,41 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     return started;
 }
 
-void ExpertTier::await_fetch(cudaStream_t main) { cudaStreamWaitEvent(main, fetch_ev_, 0); }
+void ExpertTier::await_fetch(cudaStream_t main) {
+    if (tier_failed_) {
+        (void) cudaStreamSynchronize(fetch_stream_);
+        return;
+    }
+    if (const cudaError_t ce = cudaStreamWaitEvent(main, fetch_ev_, 0); ce != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "tier await_fetch: %s", cudaGetErrorString(ce));
+        (void) cudaGetLastError();
+        tier_failed_ = true;
+        (void) cudaStreamSynchronize(fetch_stream_);
+    }
+}
 
 void ExpertTier::release_fetch(cudaStream_t main) {
     if (!fetch_scratch_used_ || fetch_scratch_banks_ <= 0) return;
     const int bank = fetch_scratch_bank_;
     fetch_scratch_used_ = false;
-    if (fetch_done_ev_[bank])
+    // Without the event the next fetch into this bank would not wait for the window: wait for it here instead.
+    if (fetch_done_ev_[bank]) {
         fetch_scratch_released_[bank] = cudaEventRecord(fetch_done_ev_[bank], main) == cudaSuccess;
+        if (!fetch_scratch_released_[bank]) {
+            (void) cudaGetLastError();
+            if (cudaStreamSynchronize(main) != cudaSuccess) {
+                (void) cudaGetLastError();
+                tier_failed_ = true;
+            }
+        }
+    }
     if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
 }
 
 void ExpertTier::promote(int layer, const Lookup& lk) {
-    if (s_.diag_tier_frozen) return;
+    if (tier_failed_ || s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
+        if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i] || lk.reading[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
         if (move_to_peer(layer, lk.experts[i], lk.host[i])) continue;

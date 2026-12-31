@@ -843,6 +843,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
     blobs_.clear();
+    pending_reads_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         const int e = ids[i];
@@ -850,12 +851,20 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-        if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
-        ram_idx_[base + e] = ram_idx_[base + v];
-        ram_idx_[base + v] = -1;
+        int32_t slot = -1;
+        if ((size_t) layer < ram_free_.size() && !ram_free_[(size_t) layer].empty()) {
+            slot = ram_free_[(size_t) layer].back();
+            ram_free_[(size_t) layer].pop_back();
+        } else {
+            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+            if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+            slot = ram_idx_[base + v];
+            ram_idx_[base + v] = -1;
+        }
+        ram_idx_[base + e] = slot;
+        pending_reads_.push_back({layer, e, slot});
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
+                          ram_[(size_t) layer] + (size_t) slot * el.blob_bytes});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;
@@ -864,7 +873,22 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     return true;
 }
 
-bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
+bool ExpertTier::await_reads(std::string& err) {
+    if (reads_.wait(err)) {
+        pending_reads_.clear();
+        return true;
+    }
+    // Roll back every mapping whose refill failed so a later lookup never treats partial bytes as resident.
+    for (const PendingRead& pr : pending_reads_) {
+        const size_t idx = (size_t) pr.layer * n_expert_ + pr.expert;
+        if (idx < ram_idx_.size() && ram_idx_[idx] == pr.slot) {
+            ram_idx_[idx] = -1;
+            if ((size_t) pr.layer < ram_free_.size()) ram_free_[(size_t) pr.layer].push_back(pr.slot);
+        }
+    }
+    pending_reads_.clear();
+    return false;
+}
 
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;

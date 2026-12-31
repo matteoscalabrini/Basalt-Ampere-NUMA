@@ -60,6 +60,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     cover_ = peer_shadow_ram_ ? (homes_.ram + homes_.peer) : homes_.ram;
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
+    pending_reads_.clear();
+    ram_free_.assign((size_t) n_layers_, {});
     spare_.assign((size_t) n_layers_, -1);
     last_miss_.assign((size_t) n_layers_ * n_expert_, 0);
     ema_main_.clear();
@@ -1050,6 +1052,8 @@ int ExpertTier::reconcile_peers_idle(int max_swaps_per_layer) {
     const bool use_looks = !looks_.empty();
     if (!use_looks && profile_looks_.empty()) return 0;
     settle();
+    if (tier_failed_) return 0;
+    const std::vector<int32_t> saved_peer_owner = peer_owner_;
     const uint64_t margin = (uint64_t) std::max(s_.admit_margin, 3);
     const uint64_t min_hot = use_looks ? 4ull : 8ull;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1102,6 +1106,10 @@ int ExpertTier::reconcile_peers_idle(int max_swaps_per_layer) {
     }
     if (total_swaps > 0) {
         land_all();
+        if (tier_failed_) {
+            peer_owner_ = saved_peer_owner;
+            return 0;
+        }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         basalt::log::info(s_.area.c_str(), "idle peer reconcile: %d H2D-only swaps across %zu peers in %.1f ms",
                           total_swaps, peers_.size(), ms);

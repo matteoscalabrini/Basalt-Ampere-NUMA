@@ -30,6 +30,24 @@ extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
     if (result == cudaSuccess && fail_bulk_sync.exchange(false)) return cudaErrorUnknown;
     return result;
 }
+static std::atomic_int fail_event_sync = 0;   // the nth wait from now reports a failure
+extern "C" cudaError_t __real_cudaEventSynchronize(cudaEvent_t event);
+extern "C" cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t event) {
+    const cudaError_t result = __real_cudaEventSynchronize(event);
+    if (result == cudaSuccess && fail_event_sync > 0 && --fail_event_sync == 0) return cudaErrorUnknown;
+    return result;
+}
+static std::atomic_int fail_h2d = 0;   // the nth host-to-device copy from now is refused at submission
+static std::atomic_int fail_peer = 0;  // the nth copy on device 1 of fail_peer_kind is refused
+static std::atomic<cudaMemcpyKind> fail_peer_kind{cudaMemcpyHostToDevice};
+extern "C" cudaError_t __real_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t st);
+extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t st) {
+    int dev = 0;
+    if (fail_peer > 0 && kind == fail_peer_kind.load() && cudaGetDevice(&dev) == cudaSuccess && dev == 1 && --fail_peer == 0)
+        return cudaErrorInvalidValue;
+    if (kind == cudaMemcpyHostToDevice && fail_h2d > 0 && --fail_h2d == 0) return cudaErrorInvalidValue;
+    return __real_cudaMemcpyAsync(dst, src, n, kind, st);
+}
 #endif
 
 static int g_fail = 0;
@@ -265,6 +283,201 @@ int main() {
         CHECK(!fail_bulk_sync && !no_room && !err.empty());
 #endif
     }
+
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+    // 3b. Two promotions land in one lookup and the wait for the second fails: neither may be served, then or after settle().
+    {
+        auto spec = make_spec(0, false, "test-land-wait-failure");
+        spec.n_layers = 1;
+        spec.layers.resize(1);
+        spec.diag_tier_vram = kBaseTarget;
+        spec.admit_uses = 2;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+        CHECK(open);
+        if (open) {
+            const int ids[2] = {kExperts - 2, kExperts - 1};
+            core::ExpertTier::Lookup lk;
+            for (int r = 0; r < 2; ++r) {
+                tier.begin_token(1);
+                CHECK(tier.lookup(0, ids, 2, lk, err));
+                tier.promote(0, lk);
+                tier.mark_gap(nullptr);
+                tier.pump(0, 0);
+            }
+            fail_event_sync = 2;
+            CHECK(!tier.lookup(0, ids, 2, lk, err) && tier.tier_failed() && fail_event_sync == 0);
+            const auto served = [&] {
+                return tier.residency_table()[(size_t) ids[0]] >= 0 || tier.residency_table()[(size_t) ids[1]] >= 0;
+            };
+            CHECK(!served());
+            tier.settle();
+            CHECK(!served());
+        }
+        fail_event_sync = 0;
+        err.clear();
+    }
+    // 3c. A fetch whose copy is refused at submission keeps the expert on the CPU and never serves the slot.
+    {
+        auto spec = make_spec(0, false, "test-refused-fetch");
+        spec.n_layers = 1;
+        spec.layers.resize(1);
+        spec.diag_tier_vram = kBaseTarget;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+        CHECK(open);
+        if (open) {
+            const int ids[2] = {kExperts - 2, kExperts - 1};
+            core::ExpertTier::Lookup lk;
+            tier.begin_token();
+            CHECK(tier.lookup(0, ids, 2, lk, err) && !lk.dev[0] && !lk.dev[1] && lk.host[0] && lk.host[1]);
+            fail_h2d = 1;
+            tier.fetch(0, lk);
+            CHECK(fail_h2d == 0 && tier.tier_failed());
+            CHECK(!lk.dev[0] && !lk.dev[1] && lk.host[0] && lk.host[1] && !lk.fetched[0] && !lk.fetched[1]);
+            const auto served = [&] {
+                return tier.residency_table()[(size_t) ids[0]] >= 0 || tier.residency_table()[(size_t) ids[1]] >= 0;
+            };
+            CHECK(!tier.lookup(0, ids, 2, lk, err) && !served());
+            tier.settle();
+            CHECK(!served());
+        }
+        fail_h2d = 0;
+        err.clear();
+    }
+    // 3d. Spill-path file read failure rolls back ram_idx_ so partial bytes are never served; retrying the same ID succeeds.
+    {
+        const std::string spath = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_spill_fault.bin";
+        const size_t l0_bytes = (size_t) kExperts * (size_t) blob;
+        {
+            std::ofstream f(spath, std::ios::binary | std::ios::trunc);
+            f.write((const char*) data.data(), (std::streamsize) l0_bytes);
+        }
+        const int sfd = platform::open_fd_utf8(spath);
+        CHECK(sfd >= 0);
+        if (sfd >= 0) {
+            auto spec = make_spec(0, false, "test-spill-read-fault");
+            spec.n_layers = 1;
+            spec.layers.resize(1);
+            spec.path = spath;
+            spec.fd = sfd;
+            spec.range = core::FileRange(spath, 0, l0_bytes);
+            spec.diag_tier_vram = kBaseTarget;
+            spec.diag_tier_ram = 4;   // force spill-path FileReads
+            core::ExpertTier tier(spec);
+            core::LoadPlan plan;
+            core::Loader loader;
+            const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+            CHECK(open);
+            if (open) {
+                const int target = kExperts - 1;
+                CHECK(tier.ram_table()[(size_t) target] < 0);
+                // Truncate file before target's offset so the async spill read fails cleanly.
+                {
+                    std::ofstream f(spath, std::ios::binary | std::ios::trunc);
+                    f.write((const char*) data.data(), (std::streamsize) ((size_t) (kExperts - 2) * (size_t) blob));
+                }
+                core::ExpertTier::Lookup lk;
+                tier.begin_token();
+                CHECK(tier.lookup(0, &target, 1, lk, err) && lk.reading[0]);
+                // await_reads inside the next lookup must fail and clear ram_idx_[target].
+                CHECK(!tier.lookup(0, &target, 1, lk, err));
+                CHECK(tier.ram_table()[(size_t) target] < 0);
+                err.clear();
+                // Restore full file and retry the same expert ID: must re-read and serve intact bytes.
+                {
+                    std::ofstream f(spath, std::ios::binary | std::ios::trunc);
+                    f.write((const char*) data.data(), (std::streamsize) l0_bytes);
+                }
+                CHECK(tier.lookup(0, &target, 1, lk, err) && lk.reading[0]);
+                tier.settle();
+                CHECK(tier.ram_table()[(size_t) target] >= 0);
+                const uint8_t* got_blob = tier.locate(0, target).pinned;
+                CHECK(got_blob != nullptr &&
+                      std::memcmp(got_blob, data.data() + (size_t) target * (size_t) blob, (size_t) blob) == 0);
+            }
+            platform::close_fd(sfd);
+        }
+        err.clear();
+    }
+    // 3e. A second-card exchange piece refused at submission (D2H or H2D) fails the tier without publishing moves.
+    if (n_dev >= 2) {
+        uint64_t free1 = 0, total1 = 0;
+        std::string why1;
+        CHECK(cudaSetDevice(1) == cudaSuccess);
+        const bool mem1_ok = core::device_memory(-1, free1, total1, why1);
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+        const uint64_t keep1 = (uint64_t) 24 * one_each + (12ull << 20);
+        if (mem1_ok && free1 > keep1) {
+            for (const cudaMemcpyKind kind : {cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice}) {
+                core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "test-refused-peer-piece");
+                sp.top_k = 6;
+                sp.diag_tier_vram = 8;
+                sp.admit_uses = 2;
+                sp.share_stride = blob;
+                sp.share_max_tokens = 16;
+                sp.peer_reserve_mib = (int) ((free1 - keep1) >> 20);
+                sp.gpus.mode = program::GpuMode::Peer;
+                sp.gpus.cards.resize(2);
+                sp.gpus.cards[1].device = 1;
+                auto tier_p = std::make_unique<core::ExpertTier>(sp);
+                auto& tier = *tier_p;
+                core::LoadPlan plan;
+                core::ExpertTier::Reserve res;
+                bool ok = tier.open(res, h_rows, plan, err);
+                if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+                CHECK(ok && tier.peer_homes() > 0);
+                if (!ok) break;
+                // In peer_shadow_ram mode swaps are H2D-only, so skip D2H when shadow RAM is active.
+                if (tier.peer_shadow_ram() && kind == cudaMemcpyDeviceToHost) continue;
+                const auto published = [&] {
+                    std::vector<int32_t> v = tier.ram_table();
+                    for (const auto& p : tier.peers()) v.insert(v.end(), p->residency().begin(), p->residency().end());
+                    return v;
+                };
+                std::vector<std::vector<int32_t>> cold(kLayers);
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 0; e < kExperts; ++e)
+                        if (tier.home_card(l, e) < 0 && !tier.locate(l, e).dev) cold[(size_t) l].push_back(e);
+                Lcg r{99};
+                bool refused = false;
+                for (int t = 0; t < 1000 && !refused; ++t) {
+                    tier.begin_token(1);
+                    for (int l = 0; l < kLayers && !refused; ++l) {
+                        const std::vector<int32_t>& c = cold[(size_t) l];
+                        if (c.size() < 6) break;
+                        int32_t ids[6];
+                        for (int n = 0; n < 6;) {
+                            const int32_t e = c[r.next() % c.size()];
+                            if (std::find(ids, ids + n, e) == ids + n) ids[n++] = e;
+                        }
+                        core::ExpertTier::Lookup lk;
+                        CHECK(tier.lookup(l, ids, 6, lk, err));
+                        tier.promote(l, lk);
+                        tier.mark_gap(nullptr);
+                        const std::vector<int32_t> before = published();
+                        fail_peer_kind = kind;
+                        fail_peer = 1;
+                        tier.pump(l, 3);
+                        refused = fail_peer == 0;
+                        fail_peer = 0;
+                        if (!refused) continue;
+                        CHECK(tier.tier_failed());
+                        CHECK(published() == before);
+                        tier.settle();
+                        CHECK(published() == before);
+                    }
+                }
+                CHECK(refused);
+                err.clear();
+            }
+        }
+    }
+#endif
 
     // 4. Two-card overlapped grow_start/grow_finish.
     if (n_dev >= 2) {

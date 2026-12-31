@@ -757,6 +757,9 @@ private:
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
+    struct PendingRead { int layer = 0; int expert = 0; int32_t slot = -1; };
+    std::vector<PendingRead> pending_reads_;      ///< in-flight spill fills rolled back if FileReads::wait fails
+    std::vector<std::vector<int32_t>> ram_free_;  ///< per-layer RAM slots reclaimed after a failed spill read
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
