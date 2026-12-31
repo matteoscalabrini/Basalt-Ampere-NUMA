@@ -7,8 +7,10 @@
 //   - Microbench: 40-layer swept TP=1 vs TP=2 vs TP=4 decode latency at T = 1, 4, 6.
 #include "models/deepseek41/tp_attn.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "models/deepseek41/pack.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -80,9 +83,10 @@ DiffStats compare(const std::vector<float>& got, const std::vector<float>& ref) 
     double se = 0.0, sr = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
         const double d = (double) got[i] - (double) ref[i];
-        s.max_abs = std::max(s.max_abs, std::fabs(d));
+        const double ad = std::isfinite(d) ? std::fabs(d) : std::numeric_limits<double>::infinity();
+        s.max_abs = std::max(s.max_abs, ad);
         s.max_ref = std::max(s.max_ref, std::fabs((double) ref[i]));
-        se += d * d;
+        se += ad * ad;
         sr += (double) ref[i] * (double) ref[i];
     }
     s.rel_rms = sr > 0.0 ? std::sqrt(se / sr) : std::sqrt(se);
@@ -420,7 +424,67 @@ int test_tp_degree(const std::vector<int>& devs, const std::vector<uint8_t>& h_q
 
 }  // namespace
 
+namespace basalt::core::detail {
+void reject_peer_pair_for_test(int a, int b);
+}  // namespace basalt::core::detail
+
+namespace {
+
+Pack make_synthetic_tp_pack() {
+    Pack p;
+    p.geo.n_layers = 1;
+    auto add = [&](const char* name, uint64_t bytes) {
+        TensorRef t;
+        t.type = kMxfp8;
+        t.bytes = bytes;
+        p.tensors[name] = t;
+    };
+    add("blk.0.attn_q_b.weight", kQbBytes);
+    add("blk.0.attn_output_a.weight", kOaBytes);
+    add("blk.0.attn_output_b.weight", kObBytes);
+    return p;
+}
+
+int test_rejected_p2p_pair(int dev0, int dev1) {
+    int failures = 0;
+    basalt::core::detail::reject_peer_pair_for_test(dev0, dev1);
+    const Pack pack = make_synthetic_tp_pack();
+    basalt::model::GpuCards gpus;
+    gpus.mode = basalt::program::GpuMode::Peer;
+    gpus.cards.resize(2);
+    gpus.cards[0].device = dev0;
+    gpus.cards[1].device = dev1;
+    std::vector<int> chosen;
+    const int tp_n = TpAttn::want_tp(gpus, pack, 0, chosen);
+    if (tp_n != 1 || !chosen.empty()) {
+        std::printf("FAIL: want_tp selected TP=%d on rejected pair (%d, %d)\n", tp_n, dev0, dev1);
+        ++failures;
+    }
+    TpAttn tp;
+    std::string err;
+    if (tp.init_standalone({dev0, dev1}, 1, 4, {nullptr}, {nullptr}, {nullptr}, err)) {
+        std::printf("FAIL: init_standalone succeeded on rejected pair (%d, %d)\n", dev0, dev1);
+        ++failures;
+    }
+    if (basalt::core::can_access_peer(dev0, dev1) || basalt::core::can_access_peer(dev1, dev0)) {
+        std::printf("FAIL: rejected pair (%d, %d) became accessible again\n", dev0, dev1);
+        ++failures;
+    }
+    return failures;
+}
+
+}  // namespace
+
 int main() {
+    int failures = 0;
+    // Always verify rejected P2P pairs cannot be selected or re-enabled (works even without live GPUs).
+    failures += test_rejected_p2p_pair(60, 61);
+    if (failures) {
+        std::printf("FAIL: synthetic rejected P2P pair check\n");
+        return 1;
+    }
+    std::printf("rejected P2P link guard (synthetic pair): PASS\n");
+
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
         std::printf("SKIP: need >= 2 CUDA GPUs (found %d)\n", ndev);
@@ -428,9 +492,7 @@ int main() {
     }
     std::vector<int> p2p_devs{0};
     for (int d = 1; d < ndev && p2p_devs.size() < 4; ++d) {
-        int ab = 0, ba = 0;
-        if (cudaDeviceCanAccessPeer(&ab, 0, d) == cudaSuccess && ab &&
-            cudaDeviceCanAccessPeer(&ba, d, 0) == cudaSuccess && ba) {
+        if (basalt::core::can_access_peer(0, d) && basalt::core::can_access_peer(d, 0)) {
             p2p_devs.push_back(d);
         }
     }
@@ -454,11 +516,12 @@ int main() {
     die_cuda(cudaMemcpy(d_oa_ref, h_oa.data(), h_oa.size(), cudaMemcpyHostToDevice), "up oa_ref");
     die_cuda(cudaMemcpy(d_ob_ref, h_ob.data(), h_ob.size(), cudaMemcpyHostToDevice), "up ob_ref");
 
-    int failures = 0;
     failures += test_tp_degree({p2p_devs[0], p2p_devs[1]}, h_qb, h_oa, h_ob, d_qb_ref, d_oa_ref, d_ob_ref, st0);
     if (p2p_devs.size() >= 4) {
         failures += test_tp_degree(p2p_devs, h_qb, h_oa, h_ob, d_qb_ref, d_oa_ref, d_ob_ref, st0);
     }
+    // Reject the real (p2p_devs[0], p2p_devs[1]) pair after parity passes and verify want_tp + init_standalone refuse it.
+    failures += test_rejected_p2p_pair(p2p_devs[0], p2p_devs[1]);
 
     cudaFree(d_qb_ref);
     cudaFree(d_oa_ref);

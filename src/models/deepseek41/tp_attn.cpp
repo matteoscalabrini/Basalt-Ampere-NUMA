@@ -2,6 +2,7 @@
 // CUDA-graphed decode peer dispatch, and tiled MMQ prefill.
 #include "models/deepseek41/tp_attn.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -33,28 +34,9 @@ constexpr size_t kObRowBytes =
 constexpr size_t kObFullBytes = (size_t) kAttnEmbd * kObRowBytes;                                  // 43,253,760
 
 bool enable_p2p_pair(int a, int b) {
-    int ab = 0, ba = 0;
-    if (cudaDeviceCanAccessPeer(&ab, a, b) != cudaSuccess || !ab) return false;
-    if (cudaDeviceCanAccessPeer(&ba, b, a) != cudaSuccess || !ba) return false;
-    {
-        core::OnDevice here(a);
-        const cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
-        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        (void) cudaGetLastError();
-    }
-    {
-        core::OnDevice here(b);
-        const cudaError_t e = cudaDeviceEnablePeerAccess(a, 0);
-        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        (void) cudaGetLastError();
-    }
-    return true;
+    // Always go through core::card_link's verified bidirectional P2P cache so a link rejected by the data-integrity
+    // probe is never re-enabled for posted writes or doorbells.
+    return core::can_access_peer(a, b) && core::can_access_peer(b, a);
 }
 
 }  // namespace
@@ -132,9 +114,7 @@ int TpAttn::want_tp(const model::GpuCards& gpus, const Pack& pack, int cut, std:
     for (int c = 1; c < n_cards && (int) devs.size() < want; ++c) {
         const int d = gpus.cards[(size_t) c].device;
         if (std::find(devs.begin(), devs.end(), d) != devs.end()) continue;
-        int ab = 0, ba = 0;
-        if (cudaDeviceCanAccessPeer(&ab, dev0, d) != cudaSuccess || !ab) continue;
-        if (cudaDeviceCanAccessPeer(&ba, d, dev0) != cudaSuccess || !ba) continue;
+        if (!core::can_access_peer(dev0, d) || !core::can_access_peer(d, dev0)) continue;
         devs.push_back(d);
     }
     if ((int) devs.size() < want) {
