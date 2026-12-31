@@ -182,7 +182,7 @@ void test_engram_dense_rows(dstest::Verdict& v, void* st) {
     for (double r : ref) big = std::max(big, std::fabs(r));
     double dmax = 0, dmax_rel = 0;
     for (size_t i = 0; i < gn.size(); ++i) {
-        const double d = std::fabs((double) gn[i] - (double) go[i]);
+        const double d = dstest::abs_diff((double) gn[i], (double) go[i]);
         dmax = std::max(dmax, d);
         dmax_rel = std::max(dmax_rel, d / std::max(std::fabs((double) go[i]), 1e-3));
     }
@@ -416,7 +416,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                     for (int64_t r = 0; r < xe.n; ++r) {
                         for (int c = 0; c < H; ++c) {
                             const size_t idx = (size_t) (xe.out_off + r) * (size_t) H + (size_t) c;
-                            max_abs = std::max(max_abs, (double) std::fabs(got_l[idx] - ref_l[idx]));
+                            max_abs = std::max(max_abs, dstest::abs_diff(got_l[idx], ref_l[idx]));
                         }
                     }
                 }
@@ -558,11 +558,11 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                     const std::vector<float> got_f = f16_out.down(), ref_f = ref_out.down();
                     double large_max = 0.0;
                     for (const auto& xe : pex_meta)
-                        if (xe.n > 24)
+                        if (xe.n > prefillp::kStqPeerFusedRows)
                             for (int64_t r = 0; r < xe.n; ++r)
                                 for (int c = 0; c < H; ++c)
-                                    large_max = std::max(large_max, (double) std::fabs(
-                                        got_f[(size_t) (xe.out_off + r) * H + c] -
+                                    large_max = std::max(large_max, dstest::abs_diff(
+                                        got_f[(size_t) (xe.out_off + r) * H + c],
                                         ref_f[(size_t) (xe.out_off + r) * H + c]));
                     std::printf("stq peer prefill fp16_x_only (tight VRAM): large max abs %.2e\n", large_max);
                     v.expect(large_max < 1e-4, "fp16_x_only large experts match single-card reference");
