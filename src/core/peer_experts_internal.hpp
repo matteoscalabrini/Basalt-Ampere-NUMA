@@ -59,6 +59,9 @@ inline bool ck(cudaError_t e, const char* what, std::string& err) {
     if (cudaGetDevice(&at) != cudaSuccess) at = -1;   // unknown if the query itself failed on a poisoned context
     err = std::string("peer experts: ") + what + ": " + cudaGetErrorString(e) + " (code " +
           std::to_string((int) e) + "), device " + std::to_string(at);
+    // Drain the thread-local sticky error once it has been captured into `err` so failed peer setup does not
+    // poison subsequent CUDA calls on other devices.
+    (void) cudaGetLastError();
     return false;
 }
 

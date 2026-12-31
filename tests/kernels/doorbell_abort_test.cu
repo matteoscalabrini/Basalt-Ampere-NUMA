@@ -218,6 +218,28 @@ int main() {
     std::printf("  legacy wait: immediate not-ready observed: %s (diagnostic only)\n", legacy_waiting ? "yes" : "no");
     passed("legacy three-argument wait", start);
 
+    for (bool exact : {true, false}) {
+        const char* name = exact ? "wait_word" : "wait_flag_ge overshoot";
+        watchdog.set_case(name);
+        start = Clock::now();
+        watchdog.reset_bell();
+        std::thread writer([host] {
+            std::this_thread::sleep_for(10ms);
+            publish(*host, legacy_payload);
+        });
+        if (exact) bk::wait_word(&device->flag, kWant, stream);
+        else bk::wait_flag_ge(&device->flag, kWant - 1, stream);
+        read_payload<<<1, 1, 0, stream>>>(device);
+        bk::signal_flag(&device->started, kWant, stream);
+        check(cudaGetLastError(), name, host, stream);
+        wait_for_consumer(*host, stream);
+        if (SystemWord(host->started).load(cuda::memory_order_acquire) != kWant || host->observed != legacy_payload)
+            fail(name, "incorrect signal or payload", host, stream);
+        writer.join();
+        drain(*host, stream, name);
+        passed(name, start);
+    }
+
     watchdog.set_case("teardown");
     check(cudaStreamDestroy(stream), "destroy stream");
     check(cudaFree(seq), "free sequence");

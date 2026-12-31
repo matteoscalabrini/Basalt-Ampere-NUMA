@@ -168,8 +168,7 @@ struct JoinWord {
     ~JoinWord() { raise(); }
     void raise() {
         if (!armed) return;
-        std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
-        *(volatile uint32_t*) word = value;
+        std::atomic_ref<uint32_t>(*word).store(value, std::memory_order_release);
         armed = false;
     }
 };

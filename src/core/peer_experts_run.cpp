@@ -595,10 +595,8 @@ bool PeerExperts::arm_window_next() {
 void PeerExperts::abort_window() {
     if (win_rem_ <= 0 && !armed_) return;
     if (h_meta_) std::memset(h_meta_, 0, kMetaBytes);
-    std::atomic_thread_fence(std::memory_order_release);
     if (go_) {
-        *(volatile uint32_t*) (go_ + 1) = 1u;
-        std::atomic_thread_fence(std::memory_order_release);
+        std::atomic_ref<uint32_t>(go_[1]).store(1u, std::memory_order_release);
     }
     if (device_ >= 0) {
         On on(device_);
@@ -606,9 +604,8 @@ void PeerExperts::abort_window() {
         if (d_go_seen_) (void) cudaMemset(d_go_seen_, 0, 64);
     }
     if (go_) {
-        *(volatile uint32_t*) (go_ + 1) = 0u;
-        *(volatile uint32_t*) go_ = 0u;
-        std::atomic_thread_fence(std::memory_order_release);
+        std::atomic_ref<uint32_t>(go_[1]).store(0u, std::memory_order_release);
+        std::atomic_ref<uint32_t>(*go_).store(0u, std::memory_order_release);
     }
     go_seq_ = 0;
     armed_ = false;
@@ -653,8 +650,7 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
             return false;
         return true;
     }
-    std::atomic_thread_fence(std::memory_order_release);   // the plan before the word
-    *(volatile uint32_t*) go_ = go_seq_;
+    std::atomic_ref<uint32_t>(*go_).store(go_seq_, std::memory_order_release);
     return ok;
 }
 
