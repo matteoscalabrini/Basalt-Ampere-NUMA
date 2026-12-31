@@ -347,6 +347,7 @@ void ExpertTier::free_numa_shards() {
     }
     numa_G_ = 0;
     numa_slots_ = 0;
+    numa_sparse_down_ = false;
     numa_shard_stride_ = 0;
     numa_arena_bytes_ = 0;
     numa_dirty_.clear();
@@ -438,6 +439,7 @@ void ExpertTier::build_numa_shards() {
     }
     numa_G_ = G;
     numa_slots_ = slots;
+    numa_sparse_down_ = sparse_down;
     numa_shard_stride_ = stride;
     numa_arena_bytes_ = arena_sz;
     numa_dirty_.assign((size_t) n_layers_ * (size_t) slots, 0);
@@ -469,6 +471,7 @@ void ExpertTier::fill_numa_job_slot(int layer, int32_t slot, kernels::cpu::Exper
     if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return;
     const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
     for (int g = 0; g < numa_G_; ++g) job.numa_blobs[g] = numa_arenas_[g] + off;
+    job.numa_sparse_down = numa_sparse_down_;
     if (allow_dirty) job.numa_dirty = numa_dirty_ptr(layer, slot);
 }
 

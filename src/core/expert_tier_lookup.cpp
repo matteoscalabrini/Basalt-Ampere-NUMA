@@ -371,7 +371,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
     const size_t n_embd = (size_t) s_.n_embd;
     const size_t q81_row_bytes = (n_embd / 32u) * 36u;
     const auto* x_q81 = reinterpret_cast<const uint8_t*>(x);
-    const int job_max_t = (numa_G_ > 0 && pool_) ? pool_->numa_job_max_t(f) : kernels::cpu::MAXT;
+    const int job_max_t = (numa_G_ > 0 && pool_) ? pool_->numa_job_max_t(f, numa_sparse_down_) : kernels::cpu::MAXT;
     bool quantized[kMaxRows] = {};
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
@@ -384,11 +384,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
                 cpu_jobs_[n].act_q8_1 = act_q8_1;
                 if (numa_G_ > 0) {
                     const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i]];
-                    if (slot >= 0 && slot < numa_slots_) {
-                        const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
-                        for (int g = 0; g < numa_G_; ++g) cpu_jobs_[n].numa_blobs[g] = numa_arenas_[g] + off;
-                        if (j == start[i]) cpu_jobs_[n].numa_dirty = numa_dirty_ptr(layer, slot);
-                    }
+                    if (slot >= 0 && slot < numa_slots_) fill_numa_job_slot(layer, slot, cpu_jobs_[n], j == start[i]);
                 }
                 ++n;
             }

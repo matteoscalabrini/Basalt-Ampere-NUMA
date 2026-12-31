@@ -56,6 +56,8 @@ struct ExpertJobMulti {
     uint8_t* numa_dirty = nullptr;
     /// true when `nact` points directly to GPU-quantized `block_q8_1` (36 B/block) rather than CPU `block_q8_0` (34 B).
     bool act_q8_1 = false;
+    /// true when `numa_blobs[g]` holds column-major sparse W_down layout (valid only for gateless MXFP4, nt <= MAXT).
+    bool numa_sparse_down = false;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
@@ -152,8 +154,12 @@ public:
     int numa_node_id(int g) const { return (g >= 0 && g < numa_G_) ? numa_node_id_[g] : -1; }
     /// First pinned physical CPU of NUMA group g (for pinning shard builder threads).
     int numa_first_cpu(int g) const { return (g >= 0 && g < numa_G_) ? numa_first_cpu_[g] : -1; }
+    /// True when the NUMA host-assist group is configured (an under-populated node shares core 0).
+    bool numa_host_assist_configured() const { return numa_host_group_ >= 0; }
+    /// Total mode-10 NUMA batches started since pool construction (for diagnostics and parity tests).
+    uint64_t numa_batches() const { return numa_batches_.load(std::memory_order_relaxed); }
     /// Max tokens per ExpertJobMulti directly supported by NUMA mode 10 (kJobMaxT when wide MXFP4 tiling is active).
-    int numa_job_max_t(const NativeFmt& f) const;
+    int numa_job_max_t(const NativeFmt& f, bool sparse_down = false) const;
     /// The group of the processor the calling thread runs on (0 without split_by_groups).
     int group_here() const;
     /// Warming (with split_by_groups): byte ranges read into the caches of the group that computes them, by the parked
@@ -387,6 +393,8 @@ private:
     // Dynamic host-thread assist for the under-populated NUMA node (e.g., Node 0 with 7 workers + host core 0)
     bool numa_host_assist_ = false;
     bool numa_pipe_ = false;
+    bool numa_sparse_down_ = false;
+    std::atomic<uint64_t> numa_batches_{0};
     int numa_h_gu_chunk_ = 0;
     int numa_h_d_chunk_ = 0;
     alignas(64) std::atomic<int> numa_h_gu_next_{0};

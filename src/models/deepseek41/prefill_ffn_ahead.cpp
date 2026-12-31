@@ -453,7 +453,7 @@ void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host,
                                      const std::vector<int32_t>& pairs, std::vector<int32_t>& tok_row,
                                      core::ExpertTier* tier, int tl, int expert) {
     const int32_t numa_slot = (tier && tl >= 0 && expert >= 0) ? tier->numa_slot(tl, expert) : -1;
-    const int job_max_t = (numa_slot >= 0 && tier && tier->pool()) ? tier->pool()->numa_job_max_t(tier->fmt(tl))
+    const int job_max_t = (numa_slot >= 0 && tier && tier->pool()) ? tier->pool()->numa_job_max_t(tier->fmt(tl), tier->numa_sparse_down())
                                                                    : kernels::cpu::MAXT;
     for (size_t i = 0; i < pairs.size(); ++i) {
         if (i % (size_t) job_max_t == 0) {
@@ -524,7 +524,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     const int max_c = numa_cpu ? env_numa_max_rows : kCpuRows;
     const int max_cpu_exp = numa_cpu ? std::max(1, pinned * env_numa_share_pct / 100) : pinned;
     int cpu_exp = 0;
-    const int job_max_t = (numa_cpu && tier_->pool()) ? tier_->pool()->numa_job_max_t(tier_->fmt(tl))
+    const int job_max_t = (numa_cpu && tier_->pool()) ? tier_->pool()->numa_job_max_t(tier_->fmt(tl), tier_->numa_sparse_down())
                                                       : kernels::cpu::MAXT;
     std::vector<int32_t> tok_row((size_t) T, -1);
     for (int c = 1; !skip_cpu && c <= max_c; ++c) {

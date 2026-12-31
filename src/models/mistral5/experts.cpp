@@ -139,7 +139,7 @@ struct TierExperts::Impl {
             peer_ran[c] = 1;
             peer_on = true;
         }
-        const int job_max_t = tier->pool() ? tier->pool()->numa_job_max_t(tier->fmt(layer)) : cpu::MAXT;
+        const int job_max_t = tier->pool() ? tier->pool()->numa_job_max_t(tier->fmt(layer), tier->numa_sparse_down()) : cpu::MAXT;
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
         int nj = 0;

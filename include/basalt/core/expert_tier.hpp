@@ -442,6 +442,8 @@ public:
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
     /// NUMA shadow slot index for `(layer, expert)`, or -1 when NUMA sharding is off or the expert is not in RAM.
     int32_t numa_slot(int layer, int expert) const;
+    /// True when the NUMA shadow tier stores gateless MXFP4 W_down shards in column-major sparse layout.
+    bool numa_sparse_down() const { return numa_sparse_down_; }
     /// Populates `job.numa_blobs` (and optionally `job.numa_dirty`) for a previously snapshotted NUMA shadow slot.
     void fill_numa_job_slot(int layer, int32_t slot, kernels::cpu::ExpertJobMulti& job, bool allow_dirty = true);
 
@@ -740,6 +742,7 @@ private:
     // Opt-in multi-node row-sharded MXFP4 CPU shadow tier (--numa-shard / BASALT_NUMA_SHARD=1, unpinned MPOL_BIND)
     int numa_G_ = 0;
     int numa_slots_ = 0;
+    bool numa_sparse_down_ = false;
     size_t numa_shard_stride_ = 0;
     size_t numa_arena_bytes_ = 0;
     uint8_t* numa_arenas_[8] = {};

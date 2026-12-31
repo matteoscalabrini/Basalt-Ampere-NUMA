@@ -39,6 +39,12 @@ namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
+
+struct NativeBatchGate {
+    std::binary_semaphore& sem;
+    void lock() { sem.acquire(); }
+    void unlock() { sem.release(); }
+};
 }  // namespace
 
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
@@ -177,7 +183,8 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
         int total_avail = 0;
         for (const auto& v : node_cpus) total_avail += (int) v.size();
         const int G = (int) node_ids.size();
-        if (G >= 2 && G <= kMaxNuma && total_avail >= n_) {
+        // Every NUMA group must own at least one worker so mode 10 barriers can never wait on an empty group.
+        if (G >= 2 && G <= kMaxNuma && n_ >= G && total_avail >= n_) {
             std::vector<int> take((size_t) G, 0);
             int left = n_;
             while (left > 0) {
@@ -191,7 +198,11 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
                 }
                 if (!progressed) break;
             }
-            if (left == 0) {
+            bool all_nonempty = (left == 0);
+            for (int g = 0; g < G && all_nonempty; ++g) {
+                if (take[(size_t) g] <= 0) all_nonempty = false;
+            }
+            if (all_nonempty) {
                 numa_G_ = G;
                 numa_group_.assign((size_t) n_, 0);
                 numa_lid_.assign((size_t) n_, 0);
@@ -760,12 +771,7 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
     const int w_r0 = (g_ff * lid) / gs;
     const int w_r1 = (g_ff * (lid + 1)) / gs;
 
-    static const bool sparse_down_opt = [] {
-        const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
-        return e && e[0] == '1';
-    }();
-    const bool sparse_down =
-        !numa_use_wide_ && sparse_down_opt && gateless && cpu_avx2_ok() && mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
+    const bool sparse_down = numa_sparse_down_;
 
     for (int e = 0; e < n_exp; ++e) {
         const ExpertJobMulti& j = mjobs_[e];
@@ -1232,9 +1238,9 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     }
     if (any_exl3) {
         if ((int) exl3_buf_.size() < nb) {
-            const size_t prev = exl3_buf_.size();
-            exl3_buf_.resize((size_t) nb);
-            for (size_t i = prev; i < (size_t) nb; ++i) exl3_buf_[i].reset(new Exl3PoolBuf);
+            exl3_buf_.reserve((size_t) nb);
+            while ((int) exl3_buf_.size() < nb)
+                exl3_buf_.emplace_back(std::make_unique_for_overwrite<Exl3PoolBuf>());
         }
         for (int e = 0; e < nb; ++e) {
             const int nt = (std::min)(jobs[e].nt, MAXT);
@@ -1253,18 +1259,16 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
 
 bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return false;
-    // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
-    // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
-    // waiting driver never clears an active batch's count before acquiring.
-    batch_gate_.acquire();
+    // One driver at a time (a pool shared by the split's two tiers): RAII holds the gate through setup so any
+    // allocation failure releases it cleanly; once a batch is published, ownership hands off to finish.
+    NativeBatchGate gate{batch_gate_};
+    std::unique_lock hold(gate);
     pend_tasks_ = 0;
-    batch_held_.store(true, std::memory_order_release);
     if (n > kMaxSplitMulti) {
         // the whole layer runs here (no start/finish split), so this is where the host drains its share
         core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
         run_split_multi_native_locked(f, jobs, n);
-        batch_held_.store(false, std::memory_order_release);
-        batch_gate_.release();
+        hold.unlock();
         return false;
     }
     pend_t0_ = std::chrono::steady_clock::now();
@@ -1272,6 +1276,8 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     if (try_start_numa_batch(f, jobs, n, pend_gu_share_, pend_epoch_)) {
         pend_tasks_ = n_;
         pend_n_ = n;
+        batch_held_.store(true, std::memory_order_release);
+        hold.release();
         return true;
     }
     bool has_wide = false;
@@ -1282,14 +1288,21 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         if ((int) fallback_jobs_.size() > kMaxSplitMulti) {
             core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
             run_split_multi_native_locked(f, fallback_jobs_.data(), (int) fallback_jobs_.size());
-            batch_held_.store(false, std::memory_order_release);
-            batch_gate_.release();
+            hold.unlock();
             return false;
         }
         jobs = fallback_jobs_.data();
         n = (int) fallback_jobs_.size();
+        if (try_start_numa_batch(f, jobs, n, pend_gu_share_, pend_epoch_)) {
+            pend_tasks_ = n_;
+            pend_n_ = n;
+            batch_held_.store(true, std::memory_order_release);
+            hold.release();
+            return true;
+        }
     }
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
+    batch_held_.store(true, std::memory_order_release);
     if (n_groups_ > 0) {
         // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;
@@ -1309,6 +1322,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pend_epoch_ = ep;
         pend_tasks_ = tasks;
         pend_n_ = n;
+        hold.release();
         return true;
     }
     mode_.store(8, std::memory_order_relaxed);
@@ -1316,6 +1330,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_epoch_ = begin_batch(tasks);
     pend_tasks_ = tasks;
     pend_n_ = n;
+    hold.release();
     return true;
 }
 
@@ -1347,24 +1362,32 @@ void ExpertPool::finish_split_multi_native() {
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode) {
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
-    batch_gate_.acquire();   // one batch at a time, whoever drives the pool
+    NativeBatchGate gate{batch_gate_};
+    std::unique_lock hold(gate);   // one batch at a time, whoever drives the pool
     const auto t0 = std::chrono::steady_clock::now();
     run_split_multi_native_locked(f, jobs, n);
     if (decode && tune_low_ > 0 && n > 0)
         tune_step(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                   (double) n * (double) f.bytes);
-    batch_gate_.release();
 }
 
-int ExpertPool::numa_job_max_t(const NativeFmt& f) const {
+int ExpertPool::numa_job_max_t(const NativeFmt& f, bool sparse_down) const {
     static const bool wide_opt = [] {
         const char* e = std::getenv("BASALT_MXFP4_WIDE_T");
         return !e || e[0] != '0';
     }();
-    if (!wide_opt || numa_G_ < 2 || tune_low_ != 0 ||
+    static const bool sparse_down_opt = [] {
+        const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
+        return e && e[0] == '1';
+    }();
+    if (!wide_opt || sparse_down || numa_G_ < 2 || tune_low_ != 0 ||
         f.gu_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.d_act != GGML_TYPE_Q8_0 ||
         f.n_ffk != f.n_ff || (f.n_ff % numa_G_ != 0) || ((f.n_ff / numa_G_) % 32 != 0) ||
         (f.n_embd % numa_G_ != 0) || !mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+        return MAXT;
+    }
+    const int g_d = (int) f.n_embd / numa_G_;
+    if (sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() && mxfp4_sparse_down_fits(g_d, (int) f.n_ff)) {
         return MAXT;
     }
     return kJobMaxT;
@@ -1384,6 +1407,7 @@ void ExpertPool::split_wide_jobs(const ExpertJobMulti* jobs, int n, std::vector<
             c.blob = j.blob;
             c.fmt = j.fmt;
             c.act_q8_1 = j.act_q8_1;
+            c.numa_sparse_down = j.numa_sparse_down;
             for (int g = 0; g < 8; ++g) c.numa_blobs[g] = j.numa_blobs[g];
             c.numa_dirty = (t0 == 0) ? j.numa_dirty : nullptr;
             const int k = (std::min)(MAXT, j.nt - t0);
@@ -1398,59 +1422,68 @@ void ExpertPool::split_wide_jobs(const ExpertJobMulti* jobs, int n, std::vector<
 }
 
 bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share, uint32_t& ep) {
-    if (numa_G_ < 2 || tune_low_ != 0 || active_.load(std::memory_order_acquire) != n_ ||
+    if (n <= 0 || n > kMaxSplitMulti || numa_G_ < 2 || tune_low_ != 0 ||
+        active_.load(std::memory_order_acquire) != n_ ||
         f.gu_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.d_act != GGML_TYPE_Q8_0 ||
         f.n_ffk != f.n_ff || (f.n_ff % numa_G_ != 0) || ((f.n_ff / numa_G_) % 32 != 0) ||
         (f.n_embd % numa_G_ != 0) || !mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         return false;
     }
-    int max_nt = 0;
-    for (int e = 0; e < n; ++e) {
-        if (jobs[e].nt > kJobMaxT) return false;
-        if (jobs[e].nt > max_nt) max_nt = jobs[e].nt;
+    for (int g = 0; g < numa_G_; ++g) {
+        if (numa_gsize_arr_[g] <= 0) return false;
     }
+    const int g_ff = (int) f.n_ff / numa_G_;
+    const int g_d = (int) f.n_embd / numa_G_;
+    int max_nt = 0;
+    const bool sparse_down = jobs[0].numa_sparse_down;
     for (int i = 0; i < n; ++i) {
-        if (jobs[i].fmt != nullptr || jobs[i].numa_blobs[0] == nullptr) return false;
+        if (jobs[i].nt <= 0 || jobs[i].nt > kJobMaxT) return false;
+        if (jobs[i].fmt != nullptr || jobs[i].numa_sparse_down != sparse_down) return false;
+        for (int g = 0; g < numa_G_; ++g) {
+            if (jobs[i].numa_blobs[g] == nullptr) return false;
+        }
+        if (jobs[i].nt > max_nt) max_nt = jobs[i].nt;
+    }
+    // Sparse column-major W_down shards are only valid for gateless MXFP4 with nt <= MAXT; never read them as dense.
+    if (sparse_down) {
+        if (max_nt > MAXT || !(f.relu2_cap > 0.f) || !cpu_avx2_ok() || !mxfp4_sparse_down_fits(g_d, (int) f.n_ff)) {
+            return false;
+        }
     }
     // If a dirty expert was split across multiple MAXT jobs in this batch, disable dynamic host-assist chunking
     // for this batch so every node copies and computes in deterministic job order without racing on the same rows.
+    // Reject if an earlier job would read the same shard before the dirty job refreshes it.
     bool has_dup_dirty = false;
-    for (int i = 0; i < n && !has_dup_dirty; ++i) {
+    for (int i = 0; i < n; ++i) {
         if (jobs[i].numa_dirty == nullptr) continue;
         for (int k = 0; k < n; ++k) {
-            if (k != i && jobs[k].numa_blobs[0] == jobs[i].numa_blobs[0]) {
-                has_dup_dirty = true;
-                break;
-            }
+            if (k == i || jobs[k].numa_blobs[0] != jobs[i].numa_blobs[0]) continue;
+            if (k < i && jobs[k].numa_dirty == nullptr) return false;
+            has_dup_dirty = true;
         }
     }
-    nfmt_ = &f;
-    mjobs_ = jobs;
-    fused_n_ = n;
-    gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
-    if (n > kMaxSplitMulti) return false;
-    static const bool sparse_down_opt = [] {
-        const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
-        return e && e[0] == '1';
-    }();
     static const bool pipe_opt = [] {
         const char* e = std::getenv("BASALT_NUMA_PIPE");
         return !e || e[0] != '0';
     }();
-    const int g_ff = (int) f.n_ff / numa_G_;
-    const int g_d = (int) f.n_embd / numa_G_;
-    numa_use_wide_ = (max_nt > MAXT);
-    if (numa_use_wide_) {
-        numa_max_nt_ = max_nt;
-        numa_ff_stride_ = ((size_t) f.n_ff + 15u) & ~(size_t) 15u;
-        numa_hq_stride_ = (((size_t) (f.n_ff / 32) * 34u) + 63u) & ~(size_t) 63u;
-        const size_t need_ff = (size_t) n * (size_t) max_nt * numa_ff_stride_;
-        const size_t need_hq = (size_t) n * (size_t) max_nt * numa_hq_stride_;
+    const bool use_wide = (max_nt > MAXT);
+    if (use_wide) {
+        const size_t ff_stride = ((size_t) f.n_ff + 15u) & ~(size_t) 15u;
+        const size_t hq_stride = (((size_t) (f.n_ff / 32) * 34u) + 63u) & ~(size_t) 63u;
+        const size_t need_ff = (size_t) n * (size_t) max_nt * ff_stride;
+        const size_t need_hq = (size_t) n * (size_t) max_nt * hq_stride;
         if (numa_ff_.size() < need_ff) numa_ff_.resize(need_ff);
         if (numa_hq_.size() < need_hq) numa_hq_.resize(need_hq);
+        numa_max_nt_ = max_nt;
+        numa_ff_stride_ = ff_stride;
+        numa_hq_stride_ = hq_stride;
     }
-    const bool sparse_down = !numa_use_wide_ && sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() &&
-                             mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
+    nfmt_ = &f;
+    mjobs_ = jobs;
+    fused_n_ = n;
+    numa_use_wide_ = use_wide;
+    numa_sparse_down_ = sparse_down;
+    gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
     // Pick wider 4-row-aligned chunks on the host-assisted node (~8 chunks/exp for n>=4, ~10-12 for small n)
     // to cut atomic RMWs and TokBufFast prep churn while preserving tail balance when core 0 joins late.
     auto pick_chunk = [](int rows, int min_chunks) -> int {
@@ -1489,26 +1522,30 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
     mode_.store(10, std::memory_order_release);
     njobs_ = n_;
     ep = begin_batch(n_);
+    numa_batches_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
 void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     idle_stop();
+    auto run_numa_chunk = [&](ExpertJobMulti* cjobs, int cn, double& gu_share) -> bool {
+        uint32_t ep = 0;
+        if (!try_start_numa_batch(f, cjobs, cn, gu_share, ep)) return false;
+        if (numa_host_assist_) drain(-1, ep);
+        wait_done(n_);
+        for (int e = 0; e < cn; ++e)
+            if (cjobs[e].numa_dirty != nullptr) *cjobs[e].numa_dirty = 0;
+        hstate_.store(kIdle, std::memory_order_relaxed);
+        hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+        return true;
+    };
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         const auto a = std::chrono::steady_clock::now();
         double gu_share = 0;
-        uint32_t ep = 0;
-        if (try_start_numa_batch(f, jobs + b0, nb, gu_share, ep)) {
-            if (numa_host_assist_) drain(-1, ep);
-            wait_done(n_);
-            for (int e = 0; e < nb; ++e)
-                if (jobs[b0 + e].numa_dirty != nullptr) *jobs[b0 + e].numa_dirty = 0;
-            hstate_.store(kIdle, std::memory_order_relaxed);
-            hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-        } else {
+        if (!run_numa_chunk(jobs + b0, nb, gu_share)) {
             bool has_wide = false;
             for (int e = 0; e < nb; ++e)
                 if (jobs[b0 + e].nt > MAXT) { has_wide = true; break; }
@@ -1516,7 +1553,9 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
                 split_wide_jobs(jobs + b0, nb, fallback_jobs_);
                 for (int s0 = 0; s0 < (int) fallback_jobs_.size(); s0 += kMaxSplitMulti) {
                     const int sb = (std::min)(kMaxSplitMulti, (int) fallback_jobs_.size() - s0);
-                    run_phase(8, split_multi_batch(f, fallback_jobs_.data() + s0, sb, gu_share));
+                    if (!run_numa_chunk(fallback_jobs_.data() + s0, sb, gu_share)) {
+                        run_phase(8, split_multi_batch(f, fallback_jobs_.data() + s0, sb, gu_share));
+                    }
                 }
             } else {
                 run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
