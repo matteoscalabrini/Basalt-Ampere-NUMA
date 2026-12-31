@@ -119,7 +119,39 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     return ranked;
 }
 
-bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
+bool check_profile_save_path(const std::string& path, const std::string& model, std::string& err) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(model, ec)) {
+        err = "--expert-profile-save cannot verify model file " + model;
+        return false;
+    }
+    for (const auto& output : {path, path + ".tmp"}) {
+        if (!fs::exists(output, ec) && !ec) continue;
+        if (!ec && fs::equivalent(output, model, ec)) {
+            err = "--expert-profile-save must not overwrite the model";
+            return false;
+        }
+        if (ec) {
+            err = "--expert-profile-save cannot verify " + output + ": " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool check_profile_save_paths(const std::string& path, const std::vector<std::string>& models, std::string& err) {
+    if (models.empty()) {
+        err = "--expert-profile-save cannot verify model files (none listed)";
+        return false;
+    }
+    for (const std::string& m : models) {
+        if (!check_profile_save_path(path, m, err)) return false;
+    }
+    return true;
+}
+
+bool write_expert_profile(const std::string& path, const std::vector<std::string>& models, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
     if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
         err = "write_expert_profile: the model's layout does not fit the format";
@@ -145,6 +177,7 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     }
     const uint32_t hdr[5] = {1u, (uint32_t) n_layers, (uint32_t) n_expert, (uint32_t) ranked.size(),
                              (uint32_t) ranked.size()};
+    if (!check_profile_save_paths(path, models, err)) return false;
     const std::string tmp = path + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (f == nullptr) {
@@ -164,6 +197,11 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     return true;
+}
+
+bool write_expert_profile(const std::string& path, const std::string& model, int64_t n_layers, int64_t n_expert,
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
+    return write_expert_profile(path, std::vector<std::string>{model}, n_layers, n_expert, ranked, err);
 }
 
 ExpertCache::~ExpertCache() { close(); }
@@ -246,6 +284,7 @@ int64_t ExpertCache::mapped_bytes() const {
 }
 
 int64_t ExpertCache::slots_within(int64_t bytes) const {
+    if (!segs_.empty() && !off_.empty()) bytes -= (int64_t) kReadPast;   // a kept slot keeps the bytes read past its end
     if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;
     if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;

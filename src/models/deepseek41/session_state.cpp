@@ -37,7 +37,10 @@ void Session::save_profile(const char* why) {
     std::string err;
     if (pairs.size() != (size_t) g_.n_layers * g_.n_expert) {
         basalt::log::warn("basalt serve", "the expert profile was not saved: incomplete layer coverage");
-    } else if (core::write_expert_profile(path, g_.n_layers, g_.n_expert, pairs, err)) {
+    } else if (core::write_expert_profile(path,
+                                          !m_.pack().file.part_paths().empty() ? m_.pack().file.part_paths()
+                                                                               : m_.tiers().paths,
+                                          g_.n_layers, g_.n_expert, pairs, err)) {
         saved_lookups_ = lookups;
         basalt::log::info("basalt serve", "expert profile saved to %s (%s)", path.c_str(), why);
     } else {
