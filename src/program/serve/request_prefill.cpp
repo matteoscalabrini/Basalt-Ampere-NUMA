@@ -91,6 +91,15 @@ Flow Request::read_prompt() {
     }
     limit_parts();
     at = read_from;
+    // Going on with a read given up part-way: no stop before the one it was read toward.
+    const int read_slot = std::max(slot_b, 0);
+    const auto drop_unsafe_stop = [&](int64_t& s) {
+        if (s > at && s < n - 1 && !runtime_.slot_session(read_slot).can_resume(at, s)) s = -1;
+    };
+    drop_unsafe_stop(root_at);
+    drop_unsafe_stop(media_prefix_at);
+    drop_unsafe_stop(media_at);
+    drop_unsafe_stop(turn_at);
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;

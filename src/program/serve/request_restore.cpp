@@ -187,7 +187,12 @@ Flow Request::restore() {
     // conversation does not
     if (runtime_.o.prompt_cache > 0) respell_prompt();
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
-        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
+        // a read given up part-way serves its own request again, not every prompt that starts with it
+        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs) &&
+            runtime_.slot_session(std::max(own_slot, 0)).can_resume((int64_t) runtime_.live.size(), n - 1)) {
+            resume = (int64_t) runtime_.live.size();
+            from_live = true;
+        }
         for (const ConvCheckpoint& c : runtime_.checks)
             if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
                 resume = (int64_t) c.ids.size();
