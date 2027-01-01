@@ -34,6 +34,7 @@
 #include <atomic>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -72,6 +73,7 @@ void rope_freq_table(const RopeParams& p, float* out) {
 #include "attn_index_window.cuh"
 #include "attn_index_score.cuh"
 #include "attn_index_topk.cuh"
+#include "attn_index_topk12.cuh"
 #include "attn_index_batch.cuh"
 
 namespace basalt::models::deepseek41 {
@@ -258,6 +260,12 @@ void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32
 }
 
 size_t top_rows_workspace_bytes(int max_rows) { return sel_bytes(max_rows); }
+
+void top_rows12(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos,
+                int n_tokens, int ratio, void* stream) {
+    cudaStream_t s = as_stream(stream);
+    topk_kernel12<<<n_tokens, kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, 0);
+}
 
 void indexer_weights(const IndexerArgs& a, const float* x, int n_tokens, void* workspace, void* stream) {
     const int mt = a.max_tokens > 0 && a.max_tokens <= kMaxT ? a.max_tokens : kMaxT;
@@ -465,7 +473,16 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
                                                       kMaxCandBlocks, a.cand_n, pos, a.ratio, a.block_size);
         check_launch("cand_blocks");
     }
-    topk_kernel<<<n_tokens, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0);
+    {
+        static const bool topk12 = [] {
+            const char* e = std::getenv("BASALT_TOPK12");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (topk12)
+            topk_kernel12<<<n_tokens, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0);
+        else
+            topk_kernel<<<n_tokens, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0);
+    }
     check_launch("idx_topk");
 }
 
