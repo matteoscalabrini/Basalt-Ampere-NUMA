@@ -284,7 +284,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.peer_reserve_mib = tiers_.peer_reserve_mib;
     s.peer_reserves_mib = tiers_.peer_reserves_mib;
     // With pinned RAM page tables reserved explicitly before peer sizing, default peer reserves only cover
-    // post-pin runtime graphs and 8K prefill reduction headroom (440 MiB for TP peers, 240 MiB for non-TP peers).
+    // post-pin runtime graphs and long-prefill reduction headroom (440 MiB for TP peers, 320 MiB for non-TP peers).
     if (cards() == 1 && s.gpus.mode == program::GpuMode::Peer && s.gpus.cards.size() >= 2 &&
         !tiers_.peer_reserve_given && tiers_.peer_reserves_mib.empty()) {
         s.peer_reserves_mib.reserve(s.gpus.cards.size() - 1);
@@ -295,7 +295,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
                 for (int r = 1; r < tp_attn_->tp_n(); ++r)
                     if (tp_attn_->device(r) == pdev) { is_tp = true; break; }
             }
-            s.peer_reserves_mib.push_back(is_tp ? 440 : 240);
+            s.peer_reserves_mib.push_back(is_tp ? 440 : 320);
         }
     }
     s.expert_cache = tiers_.expert_cache;
@@ -421,6 +421,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
+    attn_batch_wide_bytes(pack_, d.attn_in_bytes, d.attn_out_bytes);
     return d;
 }
 
