@@ -230,6 +230,7 @@ bool TpAttn::init_common(const std::vector<int>& devs, int n_layers, int max_row
         peer_win_graphs_[(size_t) r].resize((size_t) (max_rows_ + 1));
     }
     single_r_tick_.assign((size_t) (max_rows_ + 1), 0);
+    oom_policy_.reset(n_layers_, max_rows_);
 
     for (int r = 0; r < tp_n_; ++r) {
         qb_[(size_t) r].assign((size_t) n_layers_, nullptr);
@@ -390,8 +391,13 @@ bool TpAttn::init_standalone(const std::vector<int>& devs, int n_layers, int max
     return true;
 }
 
-void TpAttn::evict_single_r(int R) {
-    if (R < 1 || R > max_rows_) return;
+void TpAttn::trim_peer_graph_mem() {
+    for (int r = 1; r < tp_n_ && (size_t) r < devs_.size(); ++r) (void) cudaDeviceGraphMemTrim(devs_[(size_t) r]);
+}
+
+bool TpAttn::evict_single_r(int R, bool bump_epoch) {
+    if (R < 1 || R > max_rows_) return false;
+    bool freed = false;
     for (int r = 1; r < tp_n_; ++r) {
         core::OnDevice here(devs_[(size_t) r]);
         for (int il = 0; il < n_layers_; ++il) {
@@ -400,14 +406,21 @@ void TpAttn::evict_single_r(int R) {
                 cudaGraphExecDestroy(sge.exec);
                 sge.exec = nullptr;
                 sge.q_dst = nullptr;
+                freed = true;
             }
         }
     }
     if ((size_t) R < single_r_tick_.size()) single_r_tick_[(size_t) R] = 0;
+    if (freed) {
+        trim_peer_graph_mem();
+        if (bump_epoch) oom_policy_.bump_epoch();
+    }
+    return freed;
 }
 
-void TpAttn::evict_win_r(int R) {
-    if (R < 1 || R > max_rows_) return;
+bool TpAttn::evict_win_r(int R, bool bump_epoch) {
+    if (R < 1 || R > max_rows_) return false;
+    bool freed = false;
     for (int r = 1; r < tp_n_; ++r) {
         core::OnDevice here(devs_[(size_t) r]);
         PeerGraphEntry& ge = peer_win_graphs_[(size_t) r][(size_t) R];
@@ -416,8 +429,14 @@ void TpAttn::evict_win_r(int R) {
             ge.exec = nullptr;
             ge.q_dst = nullptr;
             ge.last_used = 0;
+            freed = true;
         }
     }
+    if (freed) {
+        trim_peer_graph_mem();
+        if (bump_epoch) oom_policy_.bump_epoch();
+    }
+    return freed;
 }
 
 void TpAttn::enqueue_peer_layer(int r, int il, int R, float* d_q_dst_gpu0, const RopeTable& rope, cudaStream_t st) const {
@@ -462,27 +481,38 @@ bool TpAttn::prepare_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& 
         single_r_tick_[(size_t) R] = ++graph_tick_;
         return true;
     }
+    if (oom_policy_.single_blocked(il, R)) {
+        eager_pending_ = EagerPending{il, R, d_q_dst_gpu0, rope, true};
+        return true;
+    }
     // Ensure every peer stream is completely idle before capturing/instantiating on any peer GPU to avoid
     // multi-GPU CUDA driver lock inversion against a spinning doorbell kernel on a sibling peer.
     sync_peers();
-    // Enforce LRU cap on distinct R values holding 40 single-layer peer_graphs_ (~15-20 MiB per R per peer).
     if (single_r_tick_[(size_t) R] == 0) {
         size_t live = 0;
         int oldest_r = -1;
         uint64_t oldest_t = ~0ull;
         for (int q = 1; q <= max_rows_; ++q) {
-            if (q != R && single_r_tick_[(size_t) q] != 0) {
-                ++live;
-                if (single_r_tick_[(size_t) q] < oldest_t) {
-                    oldest_t = single_r_tick_[(size_t) q];
-                    oldest_r = q;
-                }
+            if (q != R && single_r_tick_[(size_t) q] != 0 && (++live, single_r_tick_[(size_t) q] < oldest_t)) {
+                oldest_t = single_r_tick_[(size_t) q];
+                oldest_r = q;
             }
         }
         if (live >= kMaxSinglePeerRs && oldest_r > 0) evict_single_r(oldest_r);
     }
     single_r_tick_[(size_t) R] = ++graph_tick_;
 
+    auto fall_back_eager = [&]() {
+        (void) cudaGetLastError();
+        oom_policy_.mark_single_oom(il, R);
+        if (!logged_eager_oom_) {
+            logged_eager_oom_ = true;
+            basalt::log::warn("basalt deepseek41",
+                              "tp_attn: peer graph capture out of memory, caching eager fallback until VRAM frees");
+        }
+        eager_pending_ = EagerPending{il, R, d_q_dst_gpu0, rope, true};
+        return true;
+    };
     for (int r = 1; r < tp_n_; ++r) {
         PeerGraphEntry& ge = peer_graphs_[(size_t) r][idx];
         if (ge.exec && ge.q_dst == d_q_dst_gpu0) continue;
@@ -492,7 +522,9 @@ bool TpAttn::prepare_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& 
             cudaGraphExecDestroy(ge.exec);
             ge.exec = nullptr;
         }
-        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        const cudaError_t cb = cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed);
+        if (cb == cudaErrorMemoryAllocation) return fall_back_eager();
+        if (cb != cudaSuccess) {
             err = "tp_attn: peer graph capture begin failed on GPU " + std::to_string(devs_[(size_t) r]);
             return false;
         }
@@ -501,34 +533,27 @@ bool TpAttn::prepare_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& 
         const cudaError_t ce = cudaStreamEndCapture(st, &g);
         if (ce != cudaSuccess) {
             if (g) cudaGraphDestroy(g);
+            if (ce == cudaErrorMemoryAllocation) return fall_back_eager();
             err = std::string("tp_attn: peer graph capture end failed: ") + cudaGetErrorString(ce);
             return false;
         }
         cudaError_t ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
         if (ci == cudaErrorMemoryAllocation) {
             (void) cudaGetLastError();
-            for (int q = 1; q <= max_rows_; ++q) {
-                evict_win_r(q);
-                if (q != R) evict_single_r(q);
-            }
-            ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
+            bool freed = false;
+            for (int q = 1; q <= max_rows_; ++q)
+                freed |= evict_win_r(q, false) | (q != R ? evict_single_r(q, false) : false);
+            if (freed) ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
         }
         cudaGraphDestroy(g);
-        if (ci == cudaErrorMemoryAllocation) {
-            (void) cudaGetLastError();
-            if (!logged_eager_oom_) {
-                logged_eager_oom_ = true;
-                basalt::log::warn("basalt deepseek41", "tp_attn: peer graph instantiate out of memory, falling back to eager peer launch");
-            }
-            eager_pending_ = EagerPending{il, R, d_q_dst_gpu0, rope, true};
-            return true;
-        }
+        if (ci == cudaErrorMemoryAllocation) return fall_back_eager();
         if (ci != cudaSuccess) {
             err = std::string("tp_attn: peer graph instantiate failed: ") + cudaGetErrorString(ci);
             return false;
         }
         ge.q_dst = d_q_dst_gpu0;
     }
+    oom_policy_.clear_single_oom(il, R);
     return true;
 }
 
@@ -582,31 +607,37 @@ bool TpAttn::prepare_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, 
         for (int r = 1; r < tp_n_; ++r) peer_win_graphs_[(size_t) r][(size_t) R].last_used = t;
         return true;
     }
+    if (oom_policy_.window_blocked(R)) {
+        err = "tp_attn: peer window graph out of memory (cached)";
+        return false;
+    }
     sync_peers();
-    // Enforce LRU cap on 40-layer persistent peer window graphs so peer GPUs with tight headroom never OOM.
     {
         size_t live = 0;
         int oldest_r = -1;
         uint64_t oldest_t = ~0ull;
         for (int q = 1; q <= max_rows_; ++q) {
-            if (q == R) continue;
             const PeerGraphEntry& pe = peer_win_graphs_[1][(size_t) q];
-            if (pe.exec) {
-                ++live;
-                if (pe.last_used < oldest_t) {
-                    oldest_t = pe.last_used;
-                    oldest_r = q;
-                }
+            if (q != R && pe.exec && (++live, pe.last_used < oldest_t)) {
+                oldest_t = pe.last_used;
+                oldest_r = q;
             }
         }
         if (live >= kMaxWinPeerRs && oldest_r > 0) evict_win_r(oldest_r);
     }
-    // Free any single-layer peer_graphs_ for this R before instantiating the 40-layer window graph.
-    evict_single_r(R);
     const uint64_t win_tick = ++graph_tick_;
-    const int H = heads_per_rank_;
-    const int G = groups_per_rank_;
-    const int oa_width = G * kAttnOutRank;
+    auto fail_win_oom = [&](const char* stage, cudaError_t code) {
+        (void) cudaGetLastError();
+        evict_win_r(R, /*bump_epoch=*/false);
+        oom_policy_.mark_window_oom(R);
+        if (!logged_win_oom_) {
+            logged_win_oom_ = true;
+            basalt::log::warn("basalt deepseek41",
+                              "tp_attn: peer window graph out of memory (R=%d), caching fallback until VRAM frees", R);
+        }
+        err = std::string("tp_attn: peer window graph ") + stage + " failed: " + cudaGetErrorString(code);
+        return false;
+    };
 
     for (int r = 1; r < tp_n_; ++r) {
         PeerGraphEntry& ge = peer_win_graphs_[(size_t) r][(size_t) R];
@@ -617,54 +648,47 @@ bool TpAttn::prepare_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, 
             cudaGraphExecDestroy(ge.exec);
             ge.exec = nullptr;
         }
-        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        const cudaError_t cb = cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed);
+        if (cb == cudaErrorMemoryAllocation) return fail_win_oom("capture begin", cb);
+        if (cb != cudaSuccess) {
+            evict_win_r(R, /*bump_epoch=*/false);
             err = "tp_attn: peer window graph capture begin failed on GPU " + std::to_string(devs_[(size_t) r]);
             return false;
         }
-        PeerCtrl* ctrl = peer_d_ctrl_[(size_t) r];
         for (int il = 0; il < n_layers_; ++il) {
             const RopeTable& rope = compress_ratio[(size_t) il] ? rope1 : rope0;
-            tp_attn_kernels::wait_next_word(&ctrl->go_qb, &ctrl->seen_qb, d_abort_[(size_t) r], st);
-            kernels::native_mmvq(kMxfp8Type, qb_[(size_t) r][(size_t) il], peer_d_qr_q8_[(size_t) r],
-                                 peer_d_q_local_[(size_t) r], kAttnQRank, H * kAttnHeadDim, R, st);
-            tp_attn_kernels::rope_and_copy_q_local(peer_d_q_local_[(size_t) r], d_q_dst_gpu0, peer_d_qpos_[(size_t) r],
-                                                   rope, R, H, r * H, st);
-            tp_attn_kernels::signal_seen(&d_ctrl0_->done_qb[r - 1], &ctrl->seen_qb, st);
-
-            tp_attn_kernels::wait_next_word(&ctrl->go_out, &ctrl->seen_out, d_abort_[(size_t) r], st);
-            kernels::native_mxfp8_mmvq_grouped(oa_[(size_t) r][(size_t) il], peer_d_attn_q8_[(size_t) r],
-                                               peer_d_oa_[(size_t) r], kAttnGroupIn, kAttnOutRank, G, R, st);
-            kernels::native_quantize_q8_1(peer_d_oa_[(size_t) r], peer_d_oa_q8_[(size_t) r], oa_width, R, st);
-            kernels::native_mmvq(kMxfp8Type, ob_[(size_t) r][(size_t) il], peer_d_oa_q8_[(size_t) r],
-                                 d_out_partial_[(size_t) r], oa_width, kAttnEmbd, R, st);
-            tp_attn_kernels::signal_seen(&d_ctrl0_->done_out[r - 1], &ctrl->seen_out, st);
+            enqueue_peer_layer(r, il, R, d_q_dst_gpu0, rope, st);
         }
         cudaGraph_t g = nullptr;
         const cudaError_t ce = cudaStreamEndCapture(st, &g);
         if (ce != cudaSuccess) {
             if (g) cudaGraphDestroy(g);
+            if (ce == cudaErrorMemoryAllocation) return fail_win_oom("capture end", ce);
+            evict_win_r(R, /*bump_epoch=*/false);
             err = std::string("tp_attn: peer window graph capture end failed: ") + cudaGetErrorString(ce);
             return false;
         }
         cudaError_t ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
         if (ci == cudaErrorMemoryAllocation) {
             (void) cudaGetLastError();
-            for (int q = 1; q <= max_rows_; ++q) {
-                evict_single_r(q);
-                if (q != R) evict_win_r(q);
-            }
-            ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
+            bool freed = false;
+            for (int q = 1; q <= max_rows_; ++q)
+                if (q != R) freed |= evict_win_r(q, false) | evict_single_r(q, false);
+            if (freed) ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
         }
         cudaGraphDestroy(g);
+        if (ci == cudaErrorMemoryAllocation) return fail_win_oom("instantiate", ci);
         if (ci != cudaSuccess) {
-            if (ci == cudaErrorMemoryAllocation) (void) cudaGetLastError();
-            evict_win_r(R);
+            evict_win_r(R, /*bump_epoch=*/false);
             err = std::string("tp_attn: peer window graph instantiate failed: ") + cudaGetErrorString(ci);
             return false;
         }
         ge.q_dst = d_q_dst_gpu0;
         ge.last_used = win_tick;
     }
+    oom_policy_.clear_window_oom(R);
+    // Single-layer graphs for R are now superseded by the 40-layer window graph; release them only after success.
+    evict_single_r(R, /*bump_epoch=*/true);
     return true;
 }
 
@@ -853,8 +877,10 @@ void TpAttn::close_prefill() {
         if (pf_oa_) { cudaFree(pf_oa_); pf_oa_ = nullptr; }
         if (pf_ob_) { cudaFree(pf_ob_); pf_ob_ = nullptr; }
     }
+    const bool was_open = prefill_open_;
     pf_layer_done_armed_ = false;
     prefill_open_ = false;
+    if (was_open) oom_policy_.bump_epoch();
 }
 
 bool TpAttn::begin_prefill_layer(int il, void*, std::string& err) {

@@ -10,6 +10,7 @@
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/tp_attn_oom_policy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -204,10 +205,13 @@ private:
         bool active = false;
     };
     EagerPending eager_pending_;
+    TpAttnOomPolicy oom_policy_;
     bool logged_eager_oom_ = false;
+    bool logged_win_oom_ = false;
     void enqueue_peer_layer(int r, int il, int R, float* d_q_dst_gpu0, const RopeTable& rope, cudaStream_t st) const;
-    void evict_single_r(int R);
-    void evict_win_r(int R);
+    void trim_peer_graph_mem();
+    bool evict_single_r(int R, bool bump_epoch = true);
+    bool evict_win_r(int R, bool bump_epoch = true);
     bool init_common(const std::vector<int>& devs, int n_layers, int max_rows, std::string& err);
 
     int tp_n_ = 0;
