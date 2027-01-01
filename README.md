@@ -1,110 +1,179 @@
-# Basalt-Ampere-NUMA (`sm_86` + Multi-GPU Peer + Multi-Socket/NPS4 NUMA)
+<p align="center">
+  <img src="assets/hero-banner.svg" alt="Basalt-Ampere-NUMA — sm_86 Multi-GPU Peer + Dual-EPYC NPS4 NUMA Inference Engine" width="100%">
+</p>
 
-**Basalt-Ampere-NUMA** is an NVIDIA Ampere (`sm_86` — RTX 3090, RTX 3080, RTX A6000) and multi-NUMA server fork of [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) (`ampere-sm86`, `v0.10.0-ampere.1`), built on [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and upstream [Basalt](https://github.com/jesdga95/basalt).
+<p align="center">
+  <a href="#verified-same-clock-ab-benchmarks"><img src="https://img.shields.io/badge/Target-NVIDIA%20Ampere%20sm__86-F2662B?style=flat-square" alt="NVIDIA Ampere sm_86"></a>
+  <a href="#system-architecture"><img src="https://img.shields.io/badge/NUMA-8--Node%20NPS4%20AVX2%20Mode--10-0EA5E9?style=flat-square" alt="8-Node NPS4 NUMA"></a>
+  <a href="#reference-hardware--production-profiles"><img src="https://img.shields.io/badge/Models-DeepSeek--V4.1%20552B%20%7C%20Mistral--5%20422B-10B981?style=flat-square" alt="Frontier MoE Models"></a>
+  <a href="#verification--quality-gates"><img src="https://img.shields.io/badge/Parity-23%2F23%20GPU%20%2B%2010%2F10%20CPU%20%2B%205%2F5%20Needles-8B5CF6?style=flat-square" alt="Parity Verified"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748B?style=flat-square" alt="MIT License"></a>
+</p>
 
-It is engineered for **frontier 422B–552B mixture-of-experts (MoE) inference at up to 1M FP16 KV context** on multi-GPU Ampere + multi-socket/NPS4 AMD EPYC or Intel Xeon servers — eliminating both the Ampere FP8/MXFP4 Tensor-Core prefill bottleneck and the cross-socket NUMA memory-bandwidth wall during hybrid GPU+CPU decode, with **zero quality loss** (every kernel verified against FP64/FP32 parity suites and long-context needle retrieval).
+**Basalt-Ampere-NUMA** is an NVIDIA Ampere (`sm_86` — RTX 3090, RTX 3080, RTX A6000) and multi-socket / NPS4 NUMA C++20/CUDA inference engine, forked from [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) (`ampere-sm86`, `v0.10.0-ampere.1`) on top of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and upstream [jesdga95/basalt](https://github.com/jesdga95/basalt).
 
-> **Branch layout:** `Basalt-Ampere-NUMA` (default) is cleanly rebased onto `dunkman/Basalt-Ampere` (`ampere-sm86`, `v0.10.0-ampere.1`) with our atomic `sm_86` + 5-GPU + NUMA patch stack, 32 cherry-picked `sm_86`-compatible upstream `jesdga95/basalt` `main` optimizations and fixes (2026-12-22..23), and **4-peer per-layer parallel decode striping** across both DeepSeek-V4.1-Flash and Mistral 5 Flash. Every Basalt model family builds under `-DCMAKE_CUDA_ARCHITECTURES=86`.
+It is engineered for **frontier 422B–552B mixture-of-experts (MoE) inference up to 1M FP16 KV context** on multi-GPU Ampere + multi-socket/NPS4 AMD EPYC or Intel Xeon servers — removing both the Ampere FP8/MXFP4 Tensor-Core prefill bottleneck and the cross-socket NUMA memory-bandwidth wall during hybrid GPU+CPU decode, with **zero quality loss** (every kernel verified against FP64/FP32 parity suites and long-context needle retrieval).
 
----
-
-## Verified Benchmarks (5× RTX 3090 24 GB + Dual EPYC 7532 NPS4)
-
-**Reference rig:** Dual AMD EPYC 7532 (64 cores / 128 threads, 8 NUMA nodes in NPS4), 1 TiB (16× 64 GB) 16-channel DDR4-2666 ECC (~128 GiB/node), 5× NVIDIA GeForce RTX 3090 24 GB (`sm_86`, 120 GB total VRAM, 400 W primary / 350 W peers), CUDA 13.0, GCC 13.4, `--numa-shard --bus-mode cpu-only`.
-
-### DeepSeek-V4.1-Flash 552B (MXFP4, 1M FP16 KV, DSpark `spec=6`, Vision)
-
-| Workload | Context / Prompt | Prefill (`pp`) | Decode (`tg`) | Quality / Notes |
-|---|---|---:|---:|---|
-| Live `v0.10.0+sync` needle (`1K`) | 1,268 tok | 315 t/s | 38.2 t/s (`acc=80%`) | 4/4 needles PASS (`1K`–`78K`) |
-| Live `v0.10.0+sync` needle (`8K`) | 9,830 tok | **1,294 t/s** (+2.7%) | **52.7 t/s** (+2.9%) | `0.0%` synchronous bus copy |
-| Live `v0.10.0+sync` needle (`16K`) | 19,594 tok | **1,853 t/s** (+2.7%) | 70.1 t/s (`acc=100%`) | `183.5 GiB` 8-node NUMA built in `4.45 s` |
-| Live 4-peer split sustained prose (cold / warm) | 509 gen tok | — | **67.3 / 72.4 t/s** (**+14.1% / +17.9%** vs `split=0`) | All 4 peer GPUs `61–65%` util (`0/0` stock clocks) |
-| Live 4-peer split coding (512t, `spec=6`) | 512 gen tok | — | **105.9–110.5 t/s** (**+15.0%** vs `96.1` `split=0`) | `acc=85–86%`, `dl=4.5–5.0`, `0.0%` bus copy |
-| Live `v0.10.0+sync` needle (`78K`) | 78,173 tok | **2,157–2,274 t/s** (`34.4–36.2 s`) | **78.8 t/s** (`acc=100%`, `dl=2.7`) | 4/4 needles PASS; **CPU pool up to `195.9 GB/s` on DDR4-2666** |
-| Synthetic needle sweep (`166K`) | 166,483 tok | **2,377.2 t/s** (peak 8K: **2,814**) | 84.1 t/s (58 tok) | 5/5 needles PASS (`1K`–`166K`) |
-| **Real diverse codebase (`16K`–`245K`)** | 245,940 tok | **1,892 t/s** avg (`2,220` @ 16K) | — | 251/261 active RAM experts |
-| **Real multimodal session (`467K` -> `480K`)** | 467,050 tok + 51 images | **1,238 t/s** full prompt | **111.1 t/s sustained** | **2,500 generated tokens at ~480K FP16 KV** |
-
-*Note on synthetic vs. real-world prefill & DRAM efficiency:* Repetitive synthetic filler routes through fewer unique RAM experts per chunk (~71/261) than diverse real-world codebases (~251/261); both are reported above. During decode, the 8-node `MPOL_BIND` NUMA shadow tier sustains **`195.9 GB/s`** across `512.8 GB` of AVX2 MXFP4 expert matvecs on 16-channel DDR4-2666 (~57% of theoretical raw DRAM peak) with **`0.0%`** synchronous PCIe bus copy stalls.
-
-### Mistral 5 Flash 422B (MXFP4, `92×512`, MTP `spec=4`, 5-GPU Peer Offload)
-
-| Workload | Context / Prompt | Prefill (`pp`) | Decode (`tg`) | Quality / Notes |
-|---|---|---:|---:|---|
-| Live `v0.10.0+sync` needle (`1K`) | 1,298 tok | 431 t/s | **46.7 t/s** (`acc=81%`, +2.6%) | 3/3 needles PASS (`1K`–`80K`) |
-| Live `v0.10.0+sync` needle (`20K`) | 19,967 tok | 1,222 t/s | **46.4 t/s** (`acc=70%`) | `206.4 GiB` 8-node NUMA built in `2.95 s` |
-| Live 4-peer `PeerDirect` needle (`80K`) | 79,641 tok | **1,339 t/s** (`59.5 s`, new best) | **48.7–51.3 t/s** (`20K`/`80K` needles) | 3/3 needles PASS; `2.94 s` NUMA build; `88.3%` GPU resident |
-| Live 4-peer `PeerDirect` sustained prose | 512 gen tok | — | **43.6 t/s** (**+11.2%** vs `39.2` `split=0`) | All 4 peer GPUs `74–84%` util (`0/0` stock clocks) |
-| Live 4-peer `PeerDirect` coding | 512 gen tok | — | **43.0–44.4 t/s** (`51.6` warm short) | Direct 4-peer P2P CUDA graphs + sparse `peer_return` |
-| Synthetic needle sweep (`64K`) | 65,536 tok | **1,375.4 t/s** (+9.7%) | **43–49 t/s** | 3/3 needles PASS; 5-GPU RAM prefill offload |
-
----
-
-## Architecture & Engineering Contributions
-
-This fork adds 7 focused, reviewable engineering changes cleanly on top of `dunkman/Basalt-Ampere` (`v0.10.0-ampere.1`):
-
-1. **Branchless 1-PRMT E4M3 -> FP16/BF16 Conversion (`sm_86`)**
-   - Replaces scalar/branch FP8 unpack paths in `mx_mma.cuh` and `narrow_bf16.cuh` with single-instruction `PRMT` PTX conversions.
-2. **142 TFLOP/s Zero-Spill FP16-Accum `moe_mxfp8` (MXFP8 & W4A8 MXFP4, `sm_86`)**
-   - Unlocks MXFP4 (`w_mxfp4`) and MXFP8 Tensor-Core MoE prefill on Ampere using FP16-accumulated MMA (**2×** Ampere's 71 TFLOP/s FP32-accum MMA rate), zero register spills, and `fast_tanh` activation (`moe_mxfp8_test`: `max_h_mag = 2.87e-4`, `max_down_mag = 9.31e-4`, `non_finite = 0`).
-3. **2-Part FP32-Exact FP16 Tensor-Core Sparse Indexer (`deepseek41`, `sm_80+`)**
-   - Accelerates DeepSeek-V4.1's sparse attention indexer using Ampere FP16 Tensor Cores with 2-part FP32 reconstruction (`ds41_prefill_index_parity`: `0 / 24,576` selected index diffs, `rms_rel = 7.97e-8`).
-4. **5-GPU Multi-Peer Prefill Fanout, Shared Activation Broadcast & Fused Host Reduction (`deepseek41` + `peer_share`)**
-   - Extends `PeerShare` and DeepSeek's prefill scheduler to fan out RAM-resident MoE experts across up to 8 peer GPUs in parallel.
-   - Broadcasts pre-quantized `q8_1` activations and routing weights once in pinned host memory (`PeerShare::SharedAct`) instead of redundant per-peer D2H copies.
-   - Streams peer-reduced FP32 sums directly to pinned host memory (`PeerShare::Reduce::host_acc_dst`) and reduces across peers on a persistent host thread pool, eliminating main-GPU PCIe round-trips.
-5. **Mistral 5 Flash 422B (`92×512`) + `sm_86` SDSA/GDP Kernels & 5-GPU Peer RAM Offload (`mistral5`)**
-   - Adds Flash 422B model/profile/converter support (`92×512`, `SigmoidLogitBias`, per-layer peer placement, sliced staging for 24 GB VRAM cards).
-   - Adds branchless `e4m3->bf16` SDSA attention (`0.00e+00` diff vs chunked reference), pre-widened `ldmatrix` FP16-TC indexer, and `cp.async`-pipelined `gdp_scan_prompt` (**`1,650 µs` vs `2,823 µs` = 1.71× speedup**, `1.55e-7` vs FP64).
-   - Offloads RAM-resident prompt experts across all peer GPUs during prefill.
-6. **Platform-Clean Multi-Node `MPOL_BIND` NUMA Shadow Tier & Native CLI Flags (`--numa-shard`, `--bus-mode`)**
-   - Isolates all Linux NUMA discovery (`/sys/devices/system/node/node*/cpulist`), `mmap` + `MADV_HUGEPAGE` + `mbind(MPOL_BIND, MPOL_MF_STRICT)` node-bound allocation, and `pthread_setaffinity_np` worker pinning behind `include/basalt/platform/numa.hpp` and `src/platform/numa.cpp` (with clean non-Linux stubs and zero platform-boundary violations).
-   - Builds an unpinned row-sharded MXFP4 shadow copy of the RAM expert tier replicated by row slice across NUMA nodes so each node's pinned AVX2 workers read strictly local DDR channels (eliminating cross-socket Infinity Fabric / UPI stalls during decode).
-   - Adds first-class CLI/config flags via `data/flags.toml` (with `BASALT_NUMA_SHARD=1` and `BASALT_BUS_MODE` env-var compatibility):
-     - `--numa-shard`: enable per-NUMA-node worker pinning and `MPOL_BIND` row-sharded MXFP4 shadow tier (off by default).
-     - `--bus-mode adaptive|cpu-only|no-floor`: control decode-time synchronous PCIe offload for RAM-resident expert misses (`cpu-only` removes synchronous `fetch_rows` decode stalls while keeping async GPU promotions and prefill DMA active).
-7. **Toolchain Portability (`CMakeLists.txt`)**
-   - Adds a compile+assemble `CheckCXXSourceCompiles` probe for AVX-VNNI-INT8 (`vpdpbssd`) so Ubuntu 22.04 (`binutils 2.38`) builds cleanly with AVX2 fallback while newer toolchains (`binutils >= 2.40`) retain AVX-VNNI-INT8 automatically.
-8. **Upstream `jesdga95/basalt` `sm_86`-Native Performance & Stability Sync (2026-12-22, 24 commits)**
-   - **MXFP4 GPU decode:** double-buffered `cp.async.ca` + SMEM-staged `q8_1` + branchless `prmt.b32` `mx4_signed_pair` unpack (`mxfp4_cpasync.cuh`, `mxfp4_expert_staged.cuh`, plus empty-group staging fix).
-   - **DeepSeek-V4.1-Flash decode & prefill:** grouped `cp.async` DSpark MoE (`839 GB/s` on RTX 3090) + fused Markov head (`3.28×` batched), fused `swiglu_clamped_q8_1`, compact `WindowPlan` + batched `argmax_rows`, fused `mqa_merge` Q8_1 + KV load pipelining, register-cached `q_path` + optimized indexer top-k, early pinned-RAM expert staging during next-layer attention (`#3100`), split hand-off pipeline race fix (`#3579`), and `</think>` reasoning parser fixes.
-   - **Mistral 5 & core/serve:** one-launch prompt-chunk attention (`#3376`), bit-exact peer-card activation quantization (`#3333`), in-place one-row recurrent state (`#3324`), prompt-sort expert-ID elision, CPU expert pool atomic mode snapshot for late workers (extended to NUMA `mode 10`), loader mirrored-host reads, prompt-tail folding into the first decode window (`#3904`), and last-2s live decode tok/s reporting.
-9. **4-Peer Per-Layer Parallel Decode Striping & Upstream Peer Balancing (2026-12-23)**
-   - **Multi-peer `PeerSplit` + bandwidth-proportional balancing:** Integrates upstream `PeerSplit` (`#3412`), sparse `peer_return` (`0af19c0a8`), bandwidth-proportional main↔peer expert rank striping + zero-miss dynamic rebalancing (`be9745a14..fc80b0f02`), and the expert-arena zeroing race fix (`ad0ecae2c`).
-   - **DeepSeek-V4.1-Flash 4-peer parallel decode & balanced 5-GPU prefill:** Enables `s.peer_split` on uniform-blob packs (`BASALT_PEER_SPLIT=0` toggle for A/B) and arms/raises/finishes all peer GPUs concurrently on every layer (`ops_kernels_routed.cpp`), raising peer GPU utilization from `19–26%` to **`61–65%`** (`+14.1%–17.9%` prose, `+15.0%` coding at stock clocks) while interleaving each peer's RAM prefill experts with its own zero-copy homes (`prefill_ffn_ahead.cpp`).
-   - **Mistral 5 Flash 4-peer `PeerDirect`:** Extends `PeerLink` / `PeerDirect` from 2 peer cards up to 7 peers (`kernels.hpp`, `peer.cu`, `moe_ring.cu`, `peer_direct.cpp`) so all 4 peer RTX 3090s run direct card-to-card CUDA-graph chains on every layer (`74–84%` peer util, `+11.2%` warm prose, `1,339 pp/s` @ 80K), keeping MTP layer 36 strictly on GPU 0.
-   - **Opt-in AVX2 column-major sparse `W_down` (`BASALT_NUMA_SPARSE_DOWN=1`):** Adds `mxfp4_permute_down_colmajor` and `mxfp4_256_sparse_down_rows` (`mxfp4_cpu_rows_test`: `max_rel=2.11e-06`, `bit_diff=0`, `0` leaked `zmm`), kept opt-in for `nt=1` non-speculative workloads while speculative `nt>1` verify keeps the faster dense INT8 NUMA shadow (`2.94 s` build).
-
----
-
-## Verification & Parity Status
-
-Verified on 5× RTX 3090 (`sm_86`, CUDA 13.0, GCC 13.4, Ubuntu 22.04) — **25/25 CUDA, multi-GPU, and CPU parity/stress suites + 165/165 Python serve tests PASS**:
-
-| Check / Suite | Result |
+| Capability | Design & Measured Impact (`9f7663f0b` on 5× RTX 3090 + Dual EPYC 7532 NPS4) |
 |---|---|
-| `moe_mxfp8_test` (`sm_86` FP16-accum MXFP8/W4A8) | **PASS** (`max_h_mag=2.87e-4`, `max_down_mag=9.31e-4`, `non_finite=0`) |
-| `ampere_moe_fp4_test` (exhaustive FP4 decode & MoE) | **PASS** (all checks ok) |
-| `ds41_dspark_parity` (grouped `cp.async` DSpark + fused Markov) | **PASS** (bitwise; `839 GB/s` 5×top-3 MoE on RTX 3090, `3.28×` batched Markov) |
-| `ds41_attn_mqa_parity`, `ds41_attn_out_parity`, `ds41_q_path_parity`, `ds41_ops_parity`, `ds41_norm_parity`, `dense_ops_parity` | **PASS** (`swiglu_clamped_q8_1` bitwise, `wo_a` `832.5 GB/s`, `argmax_rows` `739.1 GB/s`) |
-| `ds41_attn_index_parity`, `ds41_prefill_index_parity` & `prefill_plan_test` | **PASS** (`0 / 24,576` selected index diffs, `rms_rel=7.97e-8`) |
-| `iq_multi_parity` & `native_expert_parity` (`--mxfp4`, `--gateless`, `--lead-peer`, `--cpu-synthetic q6_K/q8_0`) | **PASS** (`0` failures; `--lead-peer` `0 / 3,145,728` blocks differing vs GPU 0) |
-| `mistral5_sdsa_parity`, `mistral5_kernels_parity` & `mistral5_peer_exchange_parity` | **PASS** (`gdp_scan_prompt` `1.55e-7`; `dual peer exchange` + `peer_return` 768/1024/3072 + 400-return stress: `0` bad rows/flags) |
-| `tier_split_test`, `peer_balance_test`, `tier_policy_test` & `mxfp4_cpu_rows_test` | **PASS** (`sparse_down_avx2` `192x2048` `max_rel=2.11e-06`, `bit_diff=0`, `0` leaked `zmm`) |
-| `peer_share_parity`, `expert_plan_cards_test` (5 cards) & `loader_test` | **PASS** (`reduced+zero_copy` `max rel=1.61e-7`, `stage_bufs=1/3/6` `max abs=0`) |
-| `pool_native_test` (603 runs) & `pool_stress` (63 workers + host, 20 s) | **PASS** (`33,624` batches, `426,163` idle jobs, `0` races / mismatches) |
-| `shipped_profiles_test`, `auto_plan_test` & `serve/tests` (`165` tests) | **PASS** |
-| Repo hygiene (`gen.py --check`, `check_isa_isolation.py`, `check_stderr_logging.sh`, `check_cu_includes.sh`) | **PASS** (`0` leaked AVX-512 functions) |
+| **Ampere `sm_86` Tensor-Core Prefill** | 142 TFLOP/s zero-spill FP16-accum `moe_mxfp8` (2× Ampere FP32-accum rate), 1-PRMT E4M3/FP4 unpack, 2-part FP32-exact FP16-TC sparse indexer + auto `topk12` (`>= 16K`), `sm_86` GPU MXFP8 Engram dequant (**`0 ms` exposed** vs `172–176 ms/8K`), up to **`2,185 pp/s`** @ 66K |
+| **5-GPU Multi-Peer & 4-Way TP-Attn** | 4-way MXFP8 Tensor-Parallel Attention (`TpAttn`), 4-peer parallel decode striping (`PeerSplit` / `PeerDirect`), fused `Q8_1` quant+P2P broadcast, VRAM slot reclamation (**`+125` DS4.1 / `+317` M5 expert slots**), **`>= 249 MiB`** post-66K free VRAM on every GPU (`0 OOMs`) |
+| **8-Node NPS4 NUMA AVX2 Pool** | `MPOL_BIND` + `MADV_HUGEPAGE` row-sharded MXFP4 shadow tier, hierarchical mode-10 barriers, zero-spill fast & `wide-nt` (`T=9..32`) AVX2 kernels, 2-socket replicated `W_down`, sustaining **`216.6 GB/s`** live DS4.1 / **`206.6 GB/s`** M5 on 16-ch DDR4-2400 (~70.5% of raw `307.2 GB/s` DRAM peak) with `0%` sync PCIe stalls |
+| **Speculative Drafters & Serving** | DSpark (`cp.async` MoE + mapped-host `markov_w1`) reaching **`94.4 t/s`** greedy prose / **`240.4 t/s`** edit on DeepSeek-V4.1 552B; batched MTP with side-stream peer overlap reaching **`96.1 t/s`** `bs=4` aggregate / **`168.0 t/s`** edit on Mistral-5 422B; OpenAI & Anthropic APIs, vision, fail-closed safety |
 
 ---
 
-## Quick Start (Build & Run on Ampere `sm_86` + NUMA)
+## Verified Same-Clock A/B Benchmarks
 
-### Build from source
+> **Controlled A/B Methodology:** Every baseline (`e1fd1ed8d` / `e1fd1ed8d2`, Wave 3a safety baseline) and integrated candidate (`9f7663f0b` / `9f7663f0b8`, `perf/wave3-integrated`, 33 linear commits) run was executed **fresh on `:10002`** with an empty `--conversation-cache-dir`, identical initial `expert_profile.prof`, default environment (`BASALT_TOPK12` unset → auto `>= 16K`; `BASALT_DECODE_GRAPH=0`; `BASALT_NUMA_SPARSE_DOWN=0`), and locked NVML clocks (**GPU 0: `400 W @ 1850 MHz`**, **Peers 1–4: `300 W @ 1750 MHz`**, `+150 MHz` VF offset) on **2× AMD EPYC 7532 (64C/128T, 8-node NPS4) + 1 TiB 16-ch DDR4-2400 ECC + 5× RTX 3090 24 GiB (`sm_86`)**.
 
-Requires CUDA 13.0+, CMake 3.24+ (Ninja), and GCC 13+ on Linux (or VS 2022+ on Windows).
+<p align="center">
+  <img src="assets/bench-decode-ab.svg" alt="Controlled Same-Clock Decode Throughput A/B Benchmark — DeepSeek-V4.1-Flash 552B and Mistral-5-Flash-422B" width="100%">
+</p>
+
+<p align="center">
+  <img src="assets/bench-prefill-vram.svg" alt="Long-Context Prefill Throughput and 5-GPU VRAM Expert Slot Reclamation" width="100%">
+</p>
+
+### DeepSeek-V4.1-Flash 552B (`MXFP4`, 1M `FP16` KV, DSpark `spec=32`, 4-Way `TpAttn`, `bs=4`)
+
+- **Expert Slots & VRAM (`0 OOMs`, `0` eager fallbacks):** `5,212 → 5,337` (**`+125` total**: GPU 0 `652 → 656` [`+4` via mapped `markov_w1`, drafter `1.81 → 1.80 ms/block`], Peers `4,560 → 4,681` [`+121`: P1 `1,153`, P2 `1,139`, P3 `1,153`, P4 `1,236`] out of `15,360`). Post-66K free VRAM (`nvidia-smi` GPUs 0–4): `[523, 909, 676, 937, 937] → [521, 249, 314, 323, 323] MiB` (**`>= 249 MiB` headroom on all 5 GPUs**).
+- **Engram & CPU Pool Telemetry:** Prefill Engram overhead dropped from **`172–176 ms / 8K chunk` → `0 ms` exposed** on every chunk via deferred reads + `sm_86` GPU MXFP8 dequant. `TIER final`: `peer 71.2% → 71.5%`, `CPU 18.8% → 18.6%` (**`216.6 GB/s`** sustained across `4.96 TB` of DDR4-2400 reads).
+
+| Benchmark | Workload | Base (`e1fd1ed8d`) | Wave 3 (`9f7663f0b`) | Delta | Parity / Telemetry |
+|---|---|---:|---:|---:|---|
+| `math_smoke` | `T=0`, 19×12 (228) | 43.4 t/s | **52.6 t/s** | **+21.2%** | **PASS**, exact greedy SHA (`d3a312d1c4a3`) |
+| `prose_g` | `T=0`, 512 tok | 86.2 t/s (`28.19 ms`) | **94.4 t/s** (`23.73 ms`) | **+9.5%** | `peer 77.3% → 78.5%`, `cpu 12.6% → 11.3%` |
+| `prose_t06` | `T=0.6`, 512 tok | 88.1 t/s | 86.5 t/s | -1.8% | Stochastic sampling (`dl=2.01`) |
+| `code_g` | `T=0`, 512 tok | 101.7 t/s (`34.12 ms`) | **108.3 t/s** (`28.16 ms`) | **+6.5%** | `-17.5%` decode window latency |
+| `solo_edit_1` | `T=0`, 768 tok | 173.1 t/s (`57.60 ms`) | **193.6 t/s** (`43.13 ms`) | **+11.8%** | `cpu 21.8% → 18.1%`, `-25.1%` window ms |
+| `solo_edit_2` | `T=0`, 768 tok | 226.0 t/s | **240.4 t/s** | **+6.4%** | **Exact greedy SHA match** (`e8509df4971e`) |
+| `bs4_mixed` | 4×512 aggregate | 132.8 t/s (`15.43 s`) | **135.2 t/s** (`15.14 s`) | **+1.9%** | Matched cold graphs & empty cache |
+| `bs4_edit` | 4×768 aggregate | 140.8 t/s (`21.81 s`) | **142.9 t/s** (`21.50 s`) | **+1.5%** | Matched 3/4 cold prefill + 1/4 cached |
+| `needle_1p5k` | ~1.6K prompt (`1,586t`) | 526.3 pp/s | **568.0 pp/s** | **+7.9%** | **PASS** (single chunk, `0 ms` Engram) |
+| `needle_8k` | ~8.4K prompt (`8,433t`) | 1,017.9 pp/s | 1,008.3 pp/s | -0.9% | **PASS** |
+| `needle_32k` | ~34K prompt (`33,932t`) | 1,859.2 pp/s | **1,940.1 pp/s** | **+4.3%** | **PASS** (auto `topk12 >= 16K` active) |
+| `needle_64k` | ~66K prompt (`65,807t`) | 2,136.3 pp/s | **2,185.0 pp/s** | **+2.3%** | **PASS** (steady 8K chunks `2.91–2.97 s` ≈ 2,800 pp/s) |
+
+*Opt-in finding (`BASALT_DECODE_GRAPH=1`, Pass-1 ref `e4fa40228e`): keep default **OFF** (`0`) — variable speculative `dl` churns `BatchGraphKey` on `bs=4` (`bs4_mixed 106.5 t/s`, `bs4_edit 122.8 t/s`) and costs ~208 MiB GPU 0 VRAM.*
+
+### Mistral-5-Flash 422B (`MXFP4`, 131K `FP8` KV, Batched MTP `spec=16`, 4-Peer `PeerDirect`, `bs=4`)
+
+- **Expert Slots & VRAM (`0 OOMs`, `0` reclaim warnings vs 2 on base):** `8,183 → 8,500` (**`+317` total**: GPU 0 `407 → 535` [`+128` via `Session::ensure()` `ext_` auto-regrow, cutting stranded boot VRAM `1,932 → 512 MiB`], Peers `7,776 → 7,965` [`+189`: `1,997 / 1,974 / 1,997 / 1,997` across 36 MoE layers] out of `18,944`). `peer_reserve=1080 MiB` restores full **`ring=6`** (`536 MiB/peer`) on 4096-row prefill with post-32K free VRAM **`[495, 965, 960, 965, 965] MiB`**.
+- **CPU Pool Telemetry:** `199.9 → 206.6 GB/s` (**`10,995 → 10,217 ms`, `-7.1%` total CPU pool time**); VRAM hit `4.8% → 5.0%`, peer hit `79.8% → 80.4%`, CPU misses `15.4% → 14.6%`.
+
+| Benchmark | Workload | Base (`e1fd1ed8d`) | Wave 3 (`9f7663f0b`) | Delta | Parity / Telemetry |
+|---|---|---:|---:|---:|---|
+| `math_smoke` | `T=0`, 19×12 (228) | 41.1 t/s | **41.6 t/s** | **+1.2%** | **PASS**, exact greedy SHA (`81d0dce86575`) |
+| `prose_g` | `T=0`, 512 tok | 42.7 t/s (`41.45 ms`) | 42.3 t/s (**`40.19 ms`**) | -0.9% (**-3.0% win ms**) | Faster window (`dl 1.70` vs `1.77`); opt-in `SPARSE_DOWN=1` hits **45.5 t/s (+6.6%)** |
+| `solo_edit_1` | `T=0`, 768 tok | 134.9 t/s (`57.52 ms`) | 126.0 t/s (`58.57 ms`) | -6.6% | Shorter draft chain (`dl 7.38` vs `7.76`); `cpu 19.9% → 18.7%` |
+| `solo_edit_2` | `T=0`, 768 tok | 165.7 t/s | **168.0 t/s** | **+1.4%** | **Exact greedy SHA match** (`51401141eb5f`) |
+| `bs4_mixed` | 4×512 aggregate | 92.1 t/s (`22.24 s`) | **96.1 t/s** (`21.30 s`) | **+4.4%** | Batched MTP + packed 16-warp MXFP8 + in-place conv + `share_scores` |
+| `needle_32k` | ~33–35K prompt | 989.5 pp/s (`35,518t`) | 943.0 pp/s (`33,118t`) | -4.7%\* | **PASS**, **`ring=6` restored**; \*`33.1K` = 8×4096 + 350t tail vs `35.5K` = 8×4096 + 2,750t tail |
+
+*Opt-in finding (`BASALT_NUMA_SPARSE_DOWN=1`, Pass-1 ref `e4fa40228e`): speeds low-`T` solo decode (`math_smoke 45.2 t/s [+10.0%]`, `prose_g 45.5 t/s [+6.6%]`), but active-column union saturation makes the dense default faster on wide `T >= 4..8` batches (`solo_edit_2 168.0` vs `149.6 t/s`, `bs4_mixed 96.1` vs `91.2 t/s`).*
+
+<details>
+<summary><strong>Isolated Cold-DDR4 NUMA Mode-10 CPU Pool Microbenchmarks (<code>pool_numa_wide_test --bench</code>, 64C Dual EPYC 7532 NPS4)</strong></summary>
+
+Interleaved A/B (`e1fd1ed8d` vs Wave-3 Pass-1/Pass-2) over 8-node `MPOL_BIND` cold-DDR4 arenas (`2.41 GB` DS4.1 / `1.87 GB` M5), verifying isolated CPU pool scaling:
+
+| Microbenchmark Shape | Base (`e1fd1ed8d`) | Wave 3 (Mode-10 Optimized) | Effective BW / Speedup |
+|---|---:|---:|---:|
+| `barrier_tiny` (`n=1`, `T=1` / `T=4`) | `21.0–21.5` / `24.8–25.2 µs` | **`14.3–16.6` / `15.6–16.9 µs`** | **-27% / -35% barrier latency** |
+| `DS41_gated` `n=1`, `T=4` (Pass-2 balanced chunks) | `139.1 µs` (`135 GB/s`) | **`119.8 µs` (`157 GB/s`)** | **+16.1%** (`+15.2–16.1%` across `T=3..8`) |
+| `DS41_gated` `n=16` (`300.8 MB`), `T=4 / T=8` | `1,691–2,004` / `2,965–3,649 µs` | **`1,593–1,618` / `2,592–2,924 µs`** | **`187.4` / `109.5 GB/s` (+14% / +19%)** |
+| `DS41_gated` `n=16` (`300.8 MB`), `T=12 / T=16` | `4,891–4,907` / `6,185–6,229 µs` | **`3,691–3,699` / `4,637–4,651 µs`** | **`81.4` / `64.8 GB/s` (+32.6% / +33.6%)** |
+| `M5_dense` `n=16` (`187.2 MB`), `T=4 / T=8 / T=16` | `1,814` / `3,422` / `5,926 µs` | **`1,257` / `1,985` / `3,313 µs`** | **+44.3% / +72.4% / +78.8%** (`n=4 T=8`: **+79.5%**) |
+| `M5_sparse` (`SPARSE_DOWN=1`), `n=16`, `T=1 / T=4 / T=16` | `650` / `1,578` / `5,700 µs` | **`520` / `1,084` / `3,598 µs`** | **+24.8% / +45.6% / +58.4%** (`T=1` peak **`359.5 GB/s`**) |
+
+</details>
+
+<details>
+<summary><strong>Extended Ultra-Long-Context & Real-World Production Telemetry (Up to 480K Context)</strong></summary>
+
+Measured on the same 5× RTX 3090 + Dual EPYC 7532 NPS4 rig in extended real-world sessions (separate from the `<= 65,536`-token controlled A/B suite above):
+
+| Model & Workload | Context / Prompt | Prefill (`pp`) | Decode (`tg`) | Notes |
+|---|---|---:|---:|---|
+| DeepSeek-V4.1-Flash synthetic needle sweep (`166K`) | 166,483 tok | **2,377.2 pp/s** (peak 8K: 2,814) | 84.1 t/s | 5/5 needles PASS (`1K–166K`) |
+| DeepSeek-V4.1-Flash diverse real codebase (`16K–245K`) | 245,940 tok | **1,892 pp/s** avg (`2,220` @ 16K) | — | 251/261 active RAM experts per chunk |
+| DeepSeek-V4.1-Flash multimodal session (`467K → 480K`) | 467,050 tok + 51 images | **1,238 pp/s** full prompt | **111.1 t/s sustained** | 2,500 generated tokens at ~480K FP16 KV |
+| Mistral-5-Flash 422B 4-peer `PeerDirect` needle (`80K`) | 79,641 tok | **1,339 pp/s** (`59.5 s`) | **48.7–51.3 t/s** | 3/3 needles PASS (`1K–80K`) |
+
+</details>
+
+---
+
+## System Architecture
+
+<p align="center">
+  <img src="assets/architecture-overview.svg" alt="Basalt-Ampere-NUMA Three-Tier Hybrid Execution Architecture" width="100%">
+</p>
+
+Basalt-Ampere-NUMA partitions a 422B–552B MoE model across three latency-tiered memory domains so every decode window and prefill chunk exercises all 5 GPUs and all 16 DDR4 channels concurrently without synchronous PCIe fetch stalls:
+
+1. **Tier 1 — Primary GPU 0 (`sm_86`, 24 GiB):** Hosts the execution control plane, full KV cache pool (up to 1M FP16 on DeepSeek-V4.1 / 131K FP8 on Mistral-5), attention/indexer kernels (coordinating 4-way MXFP8 `TpAttn` on DeepSeek-V4.1), speculative drafters (DSpark with mapped-host `markov_w1` or batched MTP with `side_` stream overlap), GPU MXFP8 Engram dequant, and the hottest GPU 0 expert slots (with automatic `ext_` regrow after KV allocations).
+2. **Tier 2 — 4× Peer GPUs (`sm_86`, 96 GiB VRAM):** Hold the majority of VRAM-resident routed experts (~78–81% of decode expert traffic). All four peers execute concurrently on every layer via `PeerSplit` (DeepSeek-V4.1) and `PeerDirect` CUDA graphs (Mistral-5), fed by a stack-free fused `quantize_q8_1_push_p2p` activation broadcast and backed by shadow-RAM H2D-only expert swaps. During prefill, `PeerShare` fans RAM-resident experts across all 5 GPUs with shared pinned activations and fused host FP32 reduction.
+3. **Tier 3 — Dual-EPYC 8-Node NPS4 NUMA Host Tier (1 TiB 16-ch DDR4-2400):** Holds cold MXFP4 experts in an `MPOL_BIND` + `MADV_HUGEPAGE` row-sharded shadow tier across all 8 NUMA nodes (plus 2-socket replicated pre-packed `W_down` buffers). Mode-10 pinned AVX2 workers stream strictly local DDR4 channels with hierarchical per-node barriers, balanced `n=1` host-assist chunks, and zero leaked AVX-512 (`zmm`) instructions. With `--bus-mode cpu-only`, decode incurs `0.0%` synchronous PCIe stalls while prefill co-executes CPU+GPU experts up to `T=4096`.
+
+---
+
+## Fork Lineage & Engineering Stack
+
+### Repository Lineage
+
+| Fork | Primary Target | Role in Lineage |
+|---|---|---|
+| [jesdga95/basalt](https://github.com/jesdga95/basalt) | NVIDIA Blackwell (`sm_120`, `sm_121`) | Upstream C++20/CUDA inference engine, `.basalt` pack format, OpenAI/Anthropic server, and model family suite |
+| [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) | NVIDIA Ada Lovelace (`sm_89`) | Community Ada port (`v0.10.0-ada.2`), `sm_89` kernels and multi-arch build guards |
+| [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) | NVIDIA Ampere (`sm_86`) | Community Ampere port (`ampere-sm86`, `v0.10.0-ampere.1`), software FP8/NVFP4 fallbacks, single-GPU `sm_86` parity |
+| **matteoscalabrini/Basalt-Ampere-NUMA** | **Ampere `sm_86` Multi-GPU + NPS4 NUMA** | **This fork:** 142 TFLOP/s `sm_86` MoE prefill, 4-way TP-Attn, 4-peer parallel decode striping, 8-node NPS4 AVX2 mode-10 pool, VRAM slot reclamation, Wave 3a safety invariants, and Wave 3b DeepSeek-V4.1 / Mistral-5 optimizations |
+
+### Architectural Additions by Engineering Wave
+
+| Wave / Layer | Key Engineering Contributions |
+|---|---|
+| **Foundation (`sm_86` & Multi-Peer)** | Branchless 1-PRMT E4M3→FP16/BF16 unpack; 142 TFLOP/s zero-spill FP16-accum `moe_mxfp8` (MXFP8 & W4A8 MXFP4); 2-part FP32-exact FP16-TC sparse indexer (`0 / 24,576` index diffs); 5-GPU `PeerShare` prefill fanout + shared pinned `q8_1` broadcast + fused host FP32 reduction; Mistral-5-Flash-422B (`92×512`) + `sm_86` SDSA/GDP `cp.async` kernels; 4-peer `PeerSplit` & `PeerDirect` decode striping; `MPOL_BIND` NUMA shadow tier (`--numa-shard`, `--bus-mode`); AVX-VNNI-INT8 binutils portability probe |
+| **Wave 1 (NUMA Mode-10 & Fused P2P)** | Fused `quantize_q8_1_push_p2p` + zero-quant CPU MXFP4; O(1) direct-index expert dedup; 8-node NUMA shadow wired into prefill `CpuRows` (co-execution up to `T=4096`); pipelined per-expert NUMA mode 10 with `prep_tag` caching & L3 prefetch; `wide-nt` L1D weight-reuse tiling (`nt=9..32`); scoped Core 0 host-assist pinning (`ScopedCpuPin`); fractional `ext_` slot allocation; ZFS ARC free-RAM accounting |
+| **Wave 2 (TP-Attn & Shadow-RAM Swaps)** | 4-way MXFP8 Tensor-Parallel Attention (`TpAttn`) on DeepSeek-V4.1 across 4 GPUs; shadow-RAM H2D-only peer expert swaps + per-peer pacing + idle reconciler; batch Engram overlap; peer graph OOM eviction & eager fallback; persistent learned expert profiles across restarts |
+| **Wave 3a (Correctness & Safety Invariants)** | Verified bidirectional P2P probe in `TpAttn`; fail-closed transfer, spill-read, and pageable-copy guards; segmented cache read bounds & aliased profile rejection; multi-device CUDA kernel caches + `PeerExperts` error drain + scoped doorbells; unsafe yielded prompt-prefix reuse rejection; removal of sampled lookup-adoption & draft-width lookahead biases; non-finite parity enforcement; RAII pool gate & NUMA sparse metadata binding |
+| **Wave 3b — CPU NUMA Pool** | Isolated per-node pool atomics & hierarchical mode-10 barrier; zero-spill AVX2 MXFP4 fast/wide kernels (`8–20×` tighter accuracy: `4.6e-5` gu / `6.6e-6` down); NUMA-local `ff` + 2-socket replicated pre-packed `W_down`; balanced `n=1` host-assist chunking (`+16.1%` DS4.1 `n=1 T=4`); wide opt-in sparse `W_down` jobs up to `T=32` |
+| **Wave 3b — VRAM & OOM Resilience** | Pinned-RAM VRAM mapping reserve reclaiming `+125` DS4.1 / `+317` M5 expert slots; mapped-host `DSpark markov_w1`; vision reserve gated on `--vision`; per-epoch `TpAttn` graph OOM negative-cache; Mistral-5 drafter direct fallback; tuned `320 MiB` DS4.1 non-TP peer reserve (`>= 249 MiB` post-66K free) & `1080 MiB` M5 reserve (`ring=6` 4096-row prefill); `Session::ensure()` GPU 0 `ext_` slot auto-regrow |
+| **Wave 3b — DS4.1 & Mistral-5 GPU Kernels** | 16-warp grouped & packed-activation MXFP8 MMVQ; padded MQA QK^T & PRMT FP8/FP4 prefill attention; auto-enabled 12-bit histogram indexer `topk_kernel12` (`n_keys >= 16384`); deferred prefill Engram reads + `sm_86` GPU MXFP8 Engram dequant (`0 ms` exposed, `724.6 GB/s`); zero-stack `quantize_q8_1_push_p2p` & `scatter_attn_q8`; batched Mistral-5 MTP drafter with side-stream peer overlap; `float4` in-place DeltaProduct conv prep + batched `copy_rows_to_ptrs` + `share_scores` aliasing; `--reproducible` deterministic graph mode |
+
+---
+
+## Reference Hardware & Production Profiles
+
+### Reference Multi-GPU + NUMA Rig
+
+| Subsystem | Specification |
+|---|---|
+| **CPUs & NUMA Topology** | 2× AMD EPYC 7532 (64 physical cores / 128 threads total, Zen 2 AVX2), **8-node NPS4** (8 cores / 16 threads per node; Socket 0 = Nodes 0–3, Socket 1 = Nodes 4–7) |
+| **System Memory** | **1 TiB ECC DDR4-2400** (16× 64 GiB across 16 channels, ~128 GiB/node, `307.2 GB/s` theoretical aggregate peak) |
+| **GPUs** | **5× NVIDIA GeForce RTX 3090 24 GiB (`sm_86`, 120 GiB total VRAM)** — PCIe Gen4 host topology (GPU 0 on NUMA 3, GPUs 1–2 on NUMA 2 PHB, GPU 3 on NUMA 1, GPU 4 on NUMA 5) |
+| **Controlled Benchmark Clocks / Caps** | NVML locked same-clock profile: **GPU 0: `400 W @ 1850 MHz`**, **Peers 1–4: `300 W @ 1750 MHz`** (`+150 MHz` VF offset) |
+| **Software Stack** | Ubuntu 22.04 LTS (Linux 6.8), CUDA 13.0, GCC 13.4 (`-DCMAKE_CUDA_ARCHITECTURES=86`), CMake 3.24+ / Ninja |
+
+### Live Production Serving Profiles
+
+| Parameter | DeepSeek-V4.1-Flash (552B) | Mistral-5-Flash (422B) |
+|---|---|---|
+| **Pack Format / Quant** | `.basalt` v3 multi-part, **MXFP4** routed experts (`15,360` total) + MXFP8 dense/attn | `.basalt` **MXFP4** routed experts (`92×512`, `18,944` total) + MXFP8 dense/attn |
+| **Context & KV Cache** | `--max-context 1048576` (**1M tokens**), `--kv fp16` (`3,200 B/pos`, unrounded) | `--max-context 131072` (**131K tokens**), `--kv fp8` (default, `528 B/pos/layer`) |
+| **Speculative Drafter** | **DSpark** (`--spec 32`, mapped-host `markov_w1`) | **Batched MTP** (`--spec 16`, side-stream peer MoE overlap) |
+| **Multi-GPU & NUMA Mode** | `--gpu all --gpu-mode peer --numa-shard --bus-mode cpu-only` (`4-way TpAttn` + `4-peer PeerSplit`) | `--gpu all --gpu-mode peer --numa-shard --bus-mode cpu-only` (`4-peer PeerDirect` CUDA graphs) |
+| **Concurrency, Engram & Vision** | `--max-running 4`, `--ple-io ram`, `--vision dynamic` | `--max-running 4`, `--vision dynamic` |
+| **Host Wrapper** | `numactl --interleave=all` (initial placement; mode-10 shadow uses explicit `MPOL_BIND`) | `numactl --interleave=all` (mode-10 shadow uses explicit `MPOL_BIND`) |
+
+---
+
+## Quick Start, CLI Flags & Tuning Knobs
+
+### Build from Source
+
+Requires **CUDA 13.0+**, **CMake 3.24+**, **Ninja**, and **GCC 13+** on Linux (or VS 2022+ on Windows). Always pass `-DCMAKE_CUDA_ARCHITECTURES=86` (omitting it defaults to Blackwell `sm_120`).
 
 ```sh
 git clone https://github.com/matteoscalabrini/Basalt-Ampere-NUMA && cd Basalt-Ampere-NUMA
@@ -113,51 +182,104 @@ cmake -S . -B build -G Ninja \
   -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13 \
   -DCMAKE_CUDA_ARCHITECTURES=86 \
   -DBASALT_MODELS="deepseek41;mistral5"   # or -DBASALT_MODELS=all
-cmake --build build -j
+cmake --build build -j"$(nproc)"
 ```
 
-### Run on a multi-GPU + multi-NUMA server
-
-Pass `--numa-shard --bus-mode cpu-only` directly (or set `"numa-shard": true, "bus-mode": "cpu-only"` in `basalt_config.json`; legacy `BASALT_NUMA_SHARD=1` and `BASALT_BUS_MODE=cpu_only` environment variables are also honored):
+### Production Launch Examples
 
 ```sh
-# Example: DeepSeek-V4.1-Flash 552B MXFP4 on 5x RTX 3090 + 8-node NPS4 EPYC (1M FP16 KV)
-bin/basalt serve \
-  --model /path/to/DeepSeek-V4.1-Flash-1214-MXFP4.basalt \
-  --gpu 0,1,2,3,4 --gpu-mode peer \
-  --kv fp16 --max-context 1048576 \
-  --spec 6 --vision dynamic \
-  --numa-shard --bus-mode cpu-only \
-  --port 8080
+# DeepSeek-V4.1-Flash 552B MXFP4 — 5x RTX 3090 + 8-node NPS4 EPYC (1M FP16 KV, DSpark, Vision)
+numactl --interleave=all bin/basalt serve \
+  /path/to/DeepSeek-V4.1-Flash-1214-01.basalt \
+  --host 127.0.0.1 --port 8080 \
+  --gpu all --gpu-mode peer \
+  --max-running 4 --max-context 1048576 --kv fp16 \
+  --ple-io ram --spec 32 --vision dynamic \
+  --numa-shard --bus-mode cpu-only
 ```
 
 ```sh
-# Example: Mistral 5 Flash 422B MXFP4 on 5x RTX 3090 + 8-node NPS4 EPYC
-bin/basalt serve \
-  --model /path/to/Mistral-5-Flash-422B-MXFP4.basalt \
-  --gpu 0,1,2,3,4 --gpu-mode peer \
-  --kv fp8 --max-context 262144 \
-  --numa-shard --bus-mode cpu-only \
-  --port 8080
+# Mistral-5-Flash 422B MXFP4 — 5x RTX 3090 + 8-node NPS4 EPYC (131K FP8 KV, Batched MTP, Vision)
+numactl --interleave=all bin/basalt serve \
+  /path/to/Mistral-5-Flash-422B-MXFP4.basalt \
+  --host 127.0.0.1 --port 8080 \
+  --gpu all --gpu-mode peer \
+  --max-running 4 --max-context 131072 --kv fp8 \
+  --spec 16 --vision dynamic \
+  --numa-shard --bus-mode cpu-only
 ```
 
-Single-GPU / single-socket workstations can omit `--numa-shard` and `--bus-mode` (both default to upstream behavior).
+*Single-GPU or single-socket workstations can omit `--numa-shard` and `--bus-mode` (both default to upstream behavior).*
+
+### Key CLI Flags
+
+| Flag | Values / Default | Purpose |
+|---|---|---|
+| `--gpu` / `--gpu-mode` | `all` or comma list / `peer`, `split`, `pool` | Multi-GPU placement. `peer` runs primary layers on GPU 0 and stripes experts (and DS4.1 `TpAttn`) across up to 4 peer cards |
+| `--numa-shard` | switch (default `off`) | Enables per-NUMA-node AVX2 worker pinning and `MPOL_BIND` + `MADV_HUGEPAGE` row-sharded MXFP4 shadow tier |
+| `--bus-mode` | `adaptive` (default), `cpu-only`, `no-floor` | Controls decode-time synchronous PCIe offload on RAM misses; `cpu-only` eliminates synchronous `fetch_rows` stalls while keeping async H2D promotions and prefill DMA active |
+| `--peer-reserve` | MiB per peer (auto default) | Post-pin free VRAM headroom reserved on each peer GPU (defaults tuned to `320 MiB` DS4.1 non-TP peer and `1080 MiB` M5 Flash `ring=6`) |
+| `--kv` | DS4.1: `fp8` (default), `fp16` · M5: `fp8` (default), `int8` | KV cache storage format; `fp16` keeps unrounded DeepSeek latent/index caches |
+| `--max-context` | tokens (default `8192`) | Per-conversation KV capacity (up to `1048576` on DeepSeek-V4.1) |
+| `--spec` | integer window (`0` disables) | Speculative decoding window (`32` for DSpark on DS4.1, `16` for batched MTP on M5) |
+| `--ple-io` | `direct` (default), `ram` | Engram / n-gram table I/O; `ram` locks the table in RAM for zero-I/O-wait GPU dequant |
+| `--vision` | `off` (default), `dynamic`, `GPU` | Vision encoder residency (`dynamic` loads on demand and gates static VRAM reserve when off) |
+| `--reproducible` | switch (default `off`) | Enforces deterministic multi-token / CUDA graph execution ordering |
+
+### Environment Tuning Knobs (Defaults vs. Opt-In Overrides)
+
+| Variable | Default | Mode | Effect & Guidance |
+|---|---|---|---|
+| `BASALT_DS41_TP_ATTN` | **Auto (`4` on ≥4 GPUs, `2` on 2–3)** | Active default | 4-way MXFP8 Tensor-Parallel Attention on DeepSeek-V4.1. Set `0`/`1` to disable or `2`/`4` to force degree |
+| `BASALT_PEER_SPLIT` | **`1`** (≥3 GPUs, uniform packs) | Active default | Enables 4-peer concurrent per-layer decode striping (`PeerSplit` / `PeerDirect`). Set `0` for A/B comparison |
+| `BASALT_TOPK12` | **Auto (`1` when `n_keys >= 16384`)** | Active default | 12-bit histogram sparse indexer top-k (`+4.3%` @ 32K, `+2.3%` @ 64K vs baseline, zero short-prompt penalty). Set `0` or `1` to force |
+| `BASALT_PREFILL_NUMA_CPU` | **`1`** (`MAX_T=4096`, `SHARE_PCT=40`) | Active default | Co-executes RAM-resident prefill experts on the 8-node NUMA CPU pool alongside 5 GPUs. Set `0` to disable |
+| `BASALT_NUMA_PIN_HOST` | **`1`** | Active default | Scopes Core 0 host-assist pinning to `drain_numa` via RAII `ScopedCpuPin` |
+| `BASALT_DECODE_GRAPH` | **`0`** | **Opt-in (keep off)** | Per-composition batch head CUDA graphs on DS4.1; variable speculative `dl` churns `BatchGraphKey` at `bs=4` and costs ~208 MiB GPU 0 VRAM |
+| `BASALT_NUMA_SPARSE_DOWN` | **`0`** | **Opt-in** | Column-major sparse `W_down` AVX2 kernel for ReLU² (Mistral-5). Speeds low-`T` solo decode (`+6.6%` `prose_g`), but dense default wins on wide `T >= 4..8` batches |
+| `BASALT_MXFP4_EXACT` | **`0`** | **Diagnostic / Parity** | Forces exact reference AVX2 MXFP4 path instead of zero-spill fast kernel (`T >= 3`) |
+| `BASALT_NUMA_SHARD` / `BASALT_BUS_MODE` | unset | Legacy fallback | Env-var equivalents of `--numa-shard` and `--bus-mode` (prefer CLI flags or `basalt_config.json`) |
 
 ---
 
-## Upstream `Basalt-Ampere` (`sm_86`) Overview
+## Verification & Quality Gates
 
-**Basalt-Ampere** is the community NVIDIA Ampere (`sm_86`) fork of [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) and upstream [Basalt](https://github.com/jesdga95/basalt). It supports **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano / Flash**, and **Muse Glimmer 1.5**, speaking both OpenAI and Anthropic APIs.
+Verified on `perf/wave3-integrated` @ `9f7663f0b` (5× RTX 3090 `sm_86`, CUDA 13.0, GCC 13.4, Ubuntu 22.04) — **23/23 GPU parity & fault tests + 10/10 CPU parity tests + 5/5 long-context needle recalls PASS (0 failures, 0 unexpected skips, 0 OOMs)**:
+
+| Gate / Suite | Coverage | Result |
+|---|---|---|
+| **GPU Core / Tier / P2P (9/9)** | `expert_tier_grow_test`, `expert_tier_test`, `expert_tier_v8_homes_test`, `expert_cache_segmented_test`, `peer_reassign_test`, `peer_mapped_input_test`, `checkpoint_transfer_test`, `cuda_launch_test`, `doorbell_abort_test` | **9/9 PASS** |
+| **GPU DeepSeek-V4.1 (8/8)** | `ds41_dspark_parity` (mapped `w1` bitwise FNV + 3.08× batch markov), `ds41_tp_attn_parity`, `ds41_engram_parity` (`698.95 µs`, `724.6 GB/s`), `ds41_attn_index_parity` (`topk12` + FP64 oracle), `ds41_prefill_attn_parity`, `ds41_attn_mqa_parity`, `ds41_ops_parity`, `ds41_prefill_ffn_parity` | **8/8 PASS** |
+| **GPU Shared / Mistral-5 / Ampere (6/6)** | `mmvq_mx_parity` (incl. packed 16-warp MXFP8 up to `T=64`), `quantize_act_parity`, `mistral5_kernels_parity` (1-row in-place conv + `seg_of` + `copy_rows_to_ptrs`), `mistral5_sdsa_parity` (`idx_segs`), `mistral5_peer_exchange_parity` (400 stress returns), `ampere_moe_fp4_test` | **6/6 PASS** |
+| **CPU NUMA & Core Parity (10/10)** | `mxfp4_cpu_rows_test`, `pool_numa_wide_test` (default + `BASALT_MXFP4_EXACT=1`), `peer_slot_plan_test`, `tp_attn_oom_test`, `mistral5_capture_or_direct_test`, `mistral5_draft_batch_collect_test`, `prefill_plan_test`, `engram_rows_test`, `context_policy_test` | **10/10 PASS** |
+| **End-to-End Quality & Needles** | DS4.1 (`1.5K`, `8K`, `32K`, `64K`) + M5 (`32K`) needle retrieval; greedy `math_smoke` & `solo_edit_2` SHA verification on both models | **5/5 Needles PASS · Exact Greedy SHAs** |
+| **Repository Hygiene** | `check_isa_isolation.py build`, `check_file_lines.py`, `check_stderr_logging.sh`, `check_cu_includes.sh` | **PASS (`0` AVX-512 leaks, `7 <= 7` >1000L files)** |
+
+---
+
+## Supported Models & Upstream Overview
+
+Basalt-Ampere-NUMA builds all **12 upstream Basalt model families** under `-DCMAKE_CUDA_ARCHITECTURES=86` and exposes both OpenAI- and Anthropic-compatible APIs alongside the built-in web console.
 
 <p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
 
-- Upstream Ampere (`sm_86`) fork: [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere)
-- Ada (`sm_89`) fork: [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada)
-- Upstream Basalt: [jesdga95/basalt](https://github.com/jesdga95/basalt) | [basaltllm.com](https://basaltllm.com) | [Discord](https://discord.gg/HMakYWw9G6)
+| Model | Context | Drafter | Images | Pack | Precision |
+|---|---|---|---|---|---|
+| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
+| [Mistral 5 Nano / Flash](docs/models/mistral5.md) | 1M | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [precision](docs/precision/mistral5.md) |
+| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
+| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
+| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
+| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
+| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
+| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
+| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
+| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) | [precision](docs/precision/museglimmer.md) |
+| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
 
-### Single RTX 3090 (24 GB, `sm_86`) Reference Benchmark (Upstream `Basalt-Ampere`)
-
-Measured standalone on a single NVIDIA RTX 3090 (24 GB) running **Qwen4-35B-A3B** (65K context, `--vision dynamic` enabled on Basalt-Ampere):
+<details>
+<summary><strong>Single RTX 3090 (24 GB, sm_86) Reference Benchmark (Upstream Basalt-Ampere — Qwen4-35B-A3B, 65K ctx)</strong></summary>
 
 | Model Quant | Engine | Decode Avg | Think Decode | Prefill (1K / 23K) | 4-Stream Conc. | Vision | VRAM / RAM |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -166,32 +288,19 @@ Measured standalone on a single NVIDIA RTX 3090 (24 GB) running **Qwen4-35B-A3B*
 | **UD-Q3_K_XL** | `llama.cpp` (MTP n2) | 153.8 t/s | 189.0 t/s | 4,709 / 3,838 t/s | — | 39/50 | 22.4 GB VRAM |
 | **UD-Q3_K_XL** | **Basalt-Ampere (DFlash 2)** | **162.3 t/s (+6%)** | **253.8 t/s (+34%)** | **5,547 / 6,042 t/s (+57%)** | **235.5 t/s** | **42/50** | **23.6 GB VRAM + 0.9 GB RAM** |
 
-### Supported Models
+</details>
 
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [Mistral 5 Nano / Flash](docs/models/mistral5.md) | 1M | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [precision](docs/precision/mistral5.md) |
-| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) | [precision](docs/precision/museglimmer.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
+---
 
 ## Documentation
 
-- **About:** [what Basalt is and who makes it](docs/about.md).
-- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md), [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md), [documents](docs/configuration/documents.md), [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md), [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
+- **About:** [what Basalt is and who makes it](docs/about.md) · [basaltllm.com](https://basaltllm.com) · [Discord](https://discord.gg/HMakYWw9G6)
+- **Run & Configure:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md), [GPUs](docs/configuration/gpus.md), [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md), [documents](docs/configuration/documents.md), [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
+- **Build & Develop:** [building](docs/building.md), [multi-GPU architecture](docs/architecture/multi-gpu.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md), [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 
 ## Credits
 
-- **Basalt-Ampere-NUMA:** [Matteo Scalabrini](https://github.com/matteoscalabrini) — `sm_86` FP16-accum `moe_mxfp8`, 1-PRMT E4M3, 2-part FP32-exact DeepSeek sparse indexer, 5-GPU multi-peer prefill fanout & host reduction, Mistral 5 Flash 422B + SDSA/GDP optimizations, and platform-clean `MPOL_BIND` NUMA shadow tier.
+- **Basalt-Ampere-NUMA:** [Matteo Scalabrini](https://github.com/matteoscalabrini) — `sm_86` FP16-accum `moe_mxfp8`, 1-PRMT E4M3/FP4 unpack, 2-part FP32-exact DeepSeek sparse indexer & auto `topk12`, 4-way MXFP8 `TpAttn`, 5-GPU multi-peer prefill fanout & 4-peer `PeerSplit`/`PeerDirect` striping, Mistral-5-Flash-422B + batched MTP & SDSA/GDP optimizations, VRAM slot reclamation, and 8-node `MPOL_BIND` NUMA mode-10 AVX2 pool.
 - **Basalt-Ampere (`sm_86`):** [dunkman](https://github.com/dunkman) and contributors.
 - **Basalt-Ada (`sm_89`):** [KurrynDev13](https://github.com/KurrynDev13), [BenjaminBilbro](https://github.com/BenjaminBilbro), [briancappello](https://github.com/briancappello), [dunkman](https://github.com/dunkman), [akodoreign](https://github.com/akodoreign), [damien1141](https://github.com/damien1141), [chenwenqing550-source](https://github.com/chenwenqing550-source), [yusrmuttaqien](https://github.com/yusrmuttaqien), [raph559](https://github.com/raph559), and [BrilZliaN](https://github.com/BrilZliaN).
 - **Upstream Basalt:** [Jesús Gulfo (`jesdga95`)](https://github.com/jesdga95/basalt) and [contributors](https://github.com/jesdga95/basalt/graphs/contributors).
