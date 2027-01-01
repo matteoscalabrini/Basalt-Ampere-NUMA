@@ -25,11 +25,216 @@
 
 namespace cpu = basalt::kernels::cpu;
 
-#include <random>
+namespace {
 
-namespace cpu = basalt::kernels::cpu;
+double bench_now_us() {
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
-int main() {
+struct NumaArena {
+    int G = 0;
+    size_t arena_bytes = 0;
+    size_t stride = 0;
+    uint8_t* ptr[8] = {};
+    ~NumaArena() {
+        for (int g = 0; g < G; ++g)
+            if (ptr[g]) basalt::platform::free_numa_bound(ptr[g], arena_bytes);
+    }
+};
+
+bool alloc_bench_arena(const cpu::ExpertPool& pool, const cpu::NativeFmt& f, int n_slots, bool sparse_down,
+                       float neg_bias, NumaArena& out) {
+    const int G = pool.numa_groups();
+    const bool gateless = f.relu2_cap > 0.f;
+    const size_t g_ff = (size_t) f.n_ff / (size_t) G;
+    const size_t g_d = (size_t) f.n_embd / (size_t) G;
+    const size_t gate_b = g_ff * (gateless ? f.up_row : f.gu_row);
+    const size_t down_b = g_d * f.d_row;
+    const size_t raw = (gateless ? 1u : 2u) * gate_b + down_b;
+    const size_t stride = (raw + 63u) & ~size_t(63u);
+    const size_t raw_arena = (size_t) n_slots * stride;
+    const size_t arena_sz = (raw_arena + (2ull << 20) - 1) & ~((size_t) (2ull << 20) - 1);
+    out.G = G;
+    out.stride = stride;
+    out.arena_bytes = arena_sz;
+
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> th;
+    for (int g = 0; g < G; ++g) {
+        th.emplace_back([&, g] {
+            const int pin = pool.numa_first_cpu(g);
+            if (pin >= 0) (void) basalt::platform::pin_current_thread_to_cpu(pin);
+            void* mem = basalt::platform::alloc_numa_bound(arena_sz, pool.numa_node_id(g));
+            if (!mem) { ok.store(false); return; }
+            out.ptr[g] = (uint8_t*) mem;
+            // Fill deterministic realistic MXFP4 weights in parallel on the owning node.
+            std::mt19937_64 rng(0xB34C01ull + (uint64_t) g * 0x9e3779b97f4a7c15ull);
+            // For gateless ReLU2 sparse testing, bias up-row nibbles toward negative codes (8..15) if requested.
+            auto fill_mxfp4 = [&](uint8_t* dst, size_t bytes, bool bias_neg) {
+                for (size_t o = 0; o + 17 <= bytes; o += 17) {
+                    dst[o] = (uint8_t) (0x74 + (rng() & 0x07u));
+                    if (!bias_neg) {
+                        uint64_t a = rng(), b = rng();
+                        std::memcpy(dst + o + 1, &a, 8);
+                        std::memcpy(dst + o + 9, &b, 8);
+                    } else {
+                        for (int k = 0; k < 16; ++k) {
+                            // Map uniform byte to negative-biased nibble pair so ~15% of dot products are positive.
+                            const uint64_t r = rng();
+                            const uint8_t lo = ((r & 0xffu) < (uint8_t) (neg_bias * 255.f))
+                                                   ? (uint8_t) (9u + ((r >> 8) % 7u))
+                                                   : (uint8_t) (1u + ((r >> 8) % 7u));
+                            const uint8_t hi = (((r >> 16) & 0xffu) < (uint8_t) (neg_bias * 255.f))
+                                                   ? (uint8_t) (9u + ((r >> 24) % 7u))
+                                                   : (uint8_t) (1u + ((r >> 24) % 7u));
+                            dst[o + 1 + k] = (uint8_t) (lo | (hi << 4));
+                        }
+                    }
+                }
+            };
+            for (int s = 0; s < n_slots; ++s) {
+                uint8_t* base = out.ptr[g] + (size_t) s * stride;
+                if (gateless) {
+                    fill_mxfp4(base, gate_b, neg_bias > 0.f);
+                    fill_mxfp4(base + gate_b, down_b, false);
+                    if (sparse_down) cpu::mxfp4_permute_down_colmajor(base + gate_b, (int) g_d, (int) f.n_ff);
+                } else {
+                    fill_mxfp4(base, 2 * gate_b, false);
+                    fill_mxfp4(base + 2 * gate_b, down_b, false);
+                }
+            }
+        });
+    }
+    for (auto& t : th) t.join();
+    return ok.load();
+}
+
+int run_numa_bench(const char* filter) {
+    auto want = [&](const char* tag) {
+        return !filter || std::strcmp(filter, "all") == 0 || std::strcmp(filter, tag) == 0;
+    };
+    const bool prev_numa = basalt::platform::numa_shard_enabled();
+    basalt::platform::set_numa_shard_enabled(true);
+    const auto topo = cpu::detect_cpu_topology(true);
+    const int W = (int) topo.worker_cores.size();
+    cpu::ExpertPool pool(W);
+    const int G = pool.numa_groups();
+    std::printf("numa_bench: workers=%d G=%d host_assist=%d exact=%s\n",
+                pool.workers(), G, (int) pool.numa_host_assist_configured(),
+                std::getenv("BASALT_MXFP4_EXACT") ? std::getenv("BASALT_MXFP4_EXACT") : "0");
+    if (G < 2) {
+        std::printf("numa_bench: skipped (G=%d < 2)\n", G);
+        basalt::platform::set_numa_shard_enabled(prev_numa);
+        return 0;
+    }
+
+    auto run_shape = [&](const char* name, int H, int FF, float swiglu_lim, float relu2_cap,
+                         int n_slots, bool sparse_down, float neg_bias,
+                         const std::vector<std::pair<int, int>>& cases, int base_reps) {
+        cpu::NativeFmt f{};
+        std::string err;
+        if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, H, FF, f, err, swiglu_lim)) {
+            std::printf("FAIL bench fmt %s: %s\n", name, err.c_str());
+            return;
+        }
+        if (relu2_cap > 0.f) cpu::native_fmt_gateless(f, relu2_cap);
+        NumaArena arena;
+        if (!alloc_bench_arena(pool, f, n_slots, sparse_down, neg_bias, arena)) {
+            std::printf("FAIL bench alloc %s\n", name);
+            return;
+        }
+        // Build Q8_0 activations (positive-mean when testing biased ReLU2 sparsity, zero-mean otherwise).
+        std::vector<std::vector<uint8_t>> nacts(cpu::kJobMaxT, std::vector<uint8_t>(f.act_bytes));
+        std::mt19937 rng(0x123456u);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> x((size_t) H);
+        for (int t = 0; t < cpu::kJobMaxT; ++t) {
+            for (int i = 0; i < H; ++i) x[(size_t) i] = neg_bias > 0.f ? (0.45f + 0.5f * nd(rng)) : nd(rng);
+            cpu::native_quant_act(f, x.data(), nacts[(size_t) t].data());
+        }
+        std::printf("--- %s (H=%d FF=%d %.2f MB/exp, slots=%d=%.2f GB, sparse=%d) ---\n",
+                    name, H, FF, (double) f.bytes / 1e6, n_slots, (double) n_slots * (double) f.bytes / 1e9,
+                    (int) sparse_down);
+        int cursor = 0;
+        for (auto [n_exp, nt] : cases) {
+            std::vector<float> out((size_t) n_exp * (size_t) nt * (size_t) H, 0.f);
+            std::vector<cpu::ExpertJobMulti> jobs((size_t) n_exp);
+            auto prep_jobs = [&](int start_slot) {
+                for (int e = 0; e < n_exp; ++e) {
+                    const int s = (start_slot + e) % n_slots;
+                    auto& j = jobs[(size_t) e];
+                    j = {};
+                    j.blob = nullptr;
+                    j.nt = nt;
+                    j.numa_sparse_down = sparse_down;
+                    for (int g = 0; g < G; ++g) j.numa_blobs[g] = arena.ptr[g] + (size_t) s * arena.stride;
+                    for (int t = 0; t < nt; ++t) {
+                        j.nact[t] = nacts[(size_t) t].data();
+                        j.out[t] = out.data() + ((size_t) e * (size_t) nt + (size_t) t) * (size_t) H;
+                    }
+                }
+            };
+            const int warm = (base_reps >= 500) ? 100 : 6;
+            const int reps = (base_reps >= 500) ? base_reps : (n_exp >= 16 ? std::max(12, base_reps / 2) : base_reps);
+            for (int r = 0; r < warm; ++r) {
+                prep_jobs(cursor);
+                cursor = (cursor + n_exp) % n_slots;
+                pool.run_split_multi_native(f, jobs.data(), n_exp, false);
+            }
+            std::vector<double> us;
+            us.reserve((size_t) reps);
+            for (int r = 0; r < reps; ++r) {
+                prep_jobs(cursor);
+                cursor = (cursor + n_exp) % n_slots;
+                const double t0 = bench_now_us();
+                pool.run_split_multi_native(f, jobs.data(), n_exp, false);
+                us.push_back(bench_now_us() - t0);
+            }
+            std::sort(us.begin(), us.end());
+            const double p10 = us[us.size() / 10];
+            const double med = us[us.size() / 2];
+            const double p90 = us[(us.size() * 9) / 10];
+            const double gbps = (double) n_exp * (double) f.bytes / (med * 1e3);
+            std::printf("  %-14s n=%2d T=%2d: med=%7.1f us (p10=%6.1f p90=%7.1f)  %6.1f GB/s\n",
+                        name, n_exp, nt, med, p10, p90, gbps);
+        }
+    };
+
+    if (want("barrier")) {
+        run_shape("barrier_tiny", 256, 256, 10.f, 0.f, 4, false, 0.f, {{1, 1}, {1, 4}, {4, 1}}, 1000);
+    }
+    if (want("ds41")) {
+        run_shape("DS41_gated", 5120, 2304, 10.f, 0.f, 128, false, 0.f,
+                  {{1, 1}, {1, 4}, {1, 8},
+                   {4, 1}, {4, 2}, {4, 4}, {4, 6}, {4, 8}, {4, 12}, {4, 16},
+                   {16, 1}, {16, 2}, {16, 4}, {16, 6}, {16, 8}, {16, 12}, {16, 16}, {16, 32}},
+                  32);
+    }
+    if (want("m5")) {
+        // neg_bias=0.58 with positive-mean x gives ~15% non-zero ReLU2 density (realistic Mistral-5 sparsity).
+        run_shape("M5_dense", 1536, 7168, 0.f, 16.f, 160, false, 0.58f,
+                  {{1, 1}, {1, 4},
+                   {4, 1}, {4, 2}, {4, 4}, {4, 6}, {4, 8}, {4, 12}, {4, 16},
+                   {16, 1}, {16, 2}, {16, 4}, {16, 8}, {16, 16}},
+                  32);
+    }
+    if (want("sparse")) {
+        run_shape("M5_sparse", 1536, 7168, 0.f, 16.f, 160, true, 0.58f,
+                  {{1, 1}, {1, 4},
+                   {4, 1}, {4, 2}, {4, 4}, {4, 6}, {4, 8}, {4, 12}, {4, 16},
+                   {16, 1}, {16, 2}, {16, 4}, {16, 8}, {16, 16}},
+                  32);
+    }
+    basalt::platform::set_numa_shard_enabled(prev_numa);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+        return run_numa_bench(argc > 2 ? argv[2] : "all");
+    }
     int bad = 0;
     const bool prev_numa_outer = basalt::platform::numa_shard_enabled();
     basalt::platform::set_numa_shard_enabled(false);
