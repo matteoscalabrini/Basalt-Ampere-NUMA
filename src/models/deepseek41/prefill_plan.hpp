@@ -525,6 +525,62 @@ inline std::vector<int> cpu_numa_experts(const std::vector<int>& used, const std
     return take;
 }
 
+/// Prompt tokens before a fresh turn checkpoint that fold into live decode windows instead of opening the bulk
+/// Prefill path (matched to the fold window width so short tool deltas avoid GPU-0 expert-tier lends).
+inline int64_t prompt_fold_limit(int fold_window) {
+    if (fold_window <= 1) return 0;
+    if (fold_window >= 24) return 384;
+    if (fold_window >= 16) return 320;
+    if (fold_window >= 6) return 256;
+    return 128;
+}
+
+/// Maximum rows one segment (reading or decoding) may hold in a DS4.1 window without exceeding the per-segment
+/// indexer/MQA/Engram buffers or the batch row budget.
+inline int batch_seg_max_rows(int max_window, int max_spec_window, int batch_rows) {
+    return std::max(1, std::min({max_window, max_spec_window, batch_rows}));
+}
+
+/// Compact head-row packing plan for a mixed reading+decoding batch window (zero heap allocations).
+/// Reading segments only evaluate the LM head on their final row (`head[i] == 1`) or skip it (`head[i] == 0`),
+/// while decoding segments evaluate all `seg_rows[i]` rows.
+struct BatchHeadPlan {
+    static constexpr int kMaxSegs = 64;
+    int n_segs = 0;
+    int total_rows = 0;
+    int total_head = 0;
+    bool full_contiguous = false;
+    int head_off[kMaxSegs] = {};   ///< destination row offset in packed [0, total_head)
+    int src_row0[kMaxSegs] = {};   ///< source row offset in batch [0, total_rows): seg_row0 + seg_rows - head
+};
+
+inline BatchHeadPlan plan_batch_heads(const int* seg_row0, const int* seg_rows, const int* head, int n) {
+    BatchHeadPlan p;
+    const int ns = std::clamp(n, 0, BatchHeadPlan::kMaxSegs);
+    p.n_segs = ns;
+    bool all_full = ns > 0;
+    for (int i = 0; i < ns; ++i) {
+        const int r = std::max(0, seg_rows[i]);
+        const int h = std::clamp(head[i], 0, r);
+        p.total_rows += r;
+        p.head_off[i] = p.total_head;
+        p.src_row0[i] = seg_row0[i] + r - h;
+        p.total_head += h;
+        if (h != r) all_full = false;
+    }
+    p.full_contiguous = all_full && p.total_head == p.total_rows;
+    return p;
+}
+
+/// Segment index whose drafter features stage inline beside a batch window: prefers the last active decoding
+/// segment over a prompt-reading segment, falling back to `n - 1` when every segment is reading.
+inline int batch_stage_drafter_seg(const bool* is_decoding, int n) {
+    if (n <= 0) return 0;
+    for (int i = n - 1; i >= 0; --i)
+        if (is_decoding[i]) return i;
+    return n - 1;
+}
+
 /// Stable FNV-1a hash of an Engram prefill window (position, length, preceding n-1 context tokens, and window tokens).
 inline uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
                                    const std::vector<int32_t>& hist) {

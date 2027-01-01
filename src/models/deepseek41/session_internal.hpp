@@ -166,6 +166,12 @@ public:
     }
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
+    int prompt_fold_window() const override {
+        return dump_dir_.empty() ? prefillp::batch_seg_max_rows(kMaxWindow, m_.max_spec_window(), m_.batch_rows()) : 1;
+    }
+    int64_t prompt_fold_turn_limit() const override { return prefillp::prompt_fold_limit(prompt_fold_window()); }
+    // Ready for 1-line merge hook with serve-sched's adapter.hpp:
+    // int64_t prompt_fold_max_rows() const override { return prompt_fold_turn_limit(); }
     bool copy_drafts() const override { return max_window() > 1; }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -393,7 +399,8 @@ private:
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
-    bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
+    bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err,
+              bool last_row_only = false);
     void sync_rewind(int64_t pos);
     // session_batch.cpp
     static bool decode_graph_on();
@@ -463,13 +470,15 @@ private:
     }
     void drain_batch_streams();
     bool run_batch_head(const model::BatchView& v, int R, void* st);
+    bool run_batch_head_packed(const model::BatchView& v, int R, void* st);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
     bool batch_layers_stage0(const model::BatchView& v);
     bool batch_layers_stage1(const model::BatchView& v);
     // session_step.cpp
-    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
+    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out,
+                   bool last_row_only = false);
 
     // ---- gpu-mode split: the current card's state stands in the members, the other card's in its CardState (the
     // hy4flash session's pattern). cs_[c] holds card c's state while another card is current; while its own card is,

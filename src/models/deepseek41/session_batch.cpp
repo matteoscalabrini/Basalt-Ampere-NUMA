@@ -18,9 +18,11 @@ bool Session::batch_ready() const {
 // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     reclaim_lent_prompt();
+    in_prompt_ = false;
     const int T = r.n_tokens;
-    if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
-        err = "a batch window of " + std::to_string(T) + " rows without row picks";
+    const int seg_max = prefillp::batch_seg_max_rows(kMaxWindow, m_.max_spec_window(), m_.batch_rows());
+    if (T < 1 || T > seg_max) {
+        err = "a batch window of " + std::to_string(T) + " rows exceeds segment limit " + std::to_string(seg_max);
         return false;
     }
     if (!prepare_draw(r, err)) return false;
@@ -34,9 +36,11 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
     reclaim_lent_prompt();
+    in_prompt_ = false;
     const int T = r.n_tokens;
-    if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
-        err = "a batch window of " + std::to_string(T) + " rows without row picks";
+    const int seg_max = prefillp::batch_seg_max_rows(kMaxWindow, m_.max_spec_window(), m_.batch_rows());
+    if (T < 1 || T > seg_max) {
+        err = "a batch window of " + std::to_string(T) + " rows exceeds segment limit " + std::to_string(seg_max);
         return false;
     }
     core::OnDevice on0(cs_[0].dev);
@@ -122,7 +126,6 @@ bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) 
 void Session::batch_take(const model::BatchView& v, int i) {
     ToCard hc(*this, head_);   // the head rows stand with the head card
     const model::DecodeRequest& r = v.reqs[i];
-    const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     const Session* lead = static_cast<const Session*>(v.ss[0]);
     const int h = v.head[i];
     const size_t V = (size_t) g_.n_vocab;
@@ -131,16 +134,17 @@ void Session::batch_take(const model::BatchView& v, int i) {
         feat_n_ = r.n_tokens;
     }
     if (h == 0) return;
-    const int row0_h = sg.row0 + sg.rows - h;
-    const float* src = lead->blogits_ + (size_t) row0_h * V;
+    int h_off = 0;
+    for (int j = 0; j < i; ++j) h_off += v.head[j];
+    const float* src = lead->blogits_ + (size_t) h_off * V;
     cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     head_vstate_.record(lead->batch_head_approx_, h);
     if (head_vstate_.approx && head_q8_ && lead->rows_[(size_t) head_] && lead->rows_[(size_t) head_]->q8) {
         const size_t qrow = kernels::native_q8_1_bytes((int) g_.n_embd, 1);
-        const auto* qsrc = (const uint8_t*) lead->rows_[(size_t) head_]->q8 + (size_t) row0_h * qrow;
+        const auto* qsrc = (const uint8_t*) lead->rows_[(size_t) head_]->q8 + (size_t) h_off * qrow;
         cudaMemcpyAsync(head_q8_, qsrc, (size_t) h * qrow, cudaMemcpyDeviceToDevice, v.stream);
     }
-    if (r.logits) cudaMemcpyAsync(r.logits, logits_, (size_t) (r.n_tokens > 1 ? h : 1) * V * 4, cudaMemcpyDeviceToHost, v.stream);
+    if (r.logits) cudaMemcpyAsync(r.logits, logits_, (size_t) h * V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
 // its draws, as step() draws a window's (every row) or one token's
@@ -345,13 +349,14 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     Session* s = seg(i);
                     if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
                     if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, (int) card), s->eq8_on(k, (int) card),
-                                             s->ekv_on(k, (int) card)))
+                                              s->ekv_on(k, (int) card) + row0(i) * 5 * n))
                         return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 }
             }
             for (int i = 0; i < v.n; ++i) {
                 Session* s = seg(i);
-                engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
+                engram_apply(s->ekv_on(k, (int) card) + row0(i) * 5 * n, (const float*) gw->ptr, nullptr, rows(i), ea,
+                             x_ + row0(i) * kHcMult * n, st);
             }
         }
         if (drafter_) {
@@ -437,20 +442,24 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         if (drafter_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
             // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
-            Session* s = seg(v.n - 1);
+            bool is_dec[kMaxRows];
+            const int n_seg = std::min(v.n, kMaxRows);
+            for (int i = 0; i < n_seg; ++i) is_dec[i] = v.reqs[i].row_tokens != nullptr;
+            const int stage_i = prefillp::batch_stage_drafter_seg(is_dec, n_seg);
+            Session* s = seg(stage_i);
             // a drafter on the first card reads no cross there: card 1's taps cross here instead, behind the last
             // staging that still reads the drafter's rows. In split-pipeline mode card 1 never touches card 0's
             // drafter; flush_features() injects every session's taps cleanly on card 0 during draft_batch().
             const bool crossed = allow_cross_stage && split_ && drafter_card_ == 0 && card == 1;
             if (crossed) {
                 drafter_->after_staging(stream_on(drafter_card_));
-                if (!carry_feature_slots(*s, rows(v.n - 1), 1, 0)) return false;
+                if (!carry_feature_slots(*s, rows(stage_i), 1, 0)) return false;
             }
             if (card == (size_t) drafter_card_ || crossed) {
                 ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
                 std::string se;
                 DS_CUDA(cudaEventRecord(s->feat_ev_on(drafter_card_), stream_));
-                s->staged_ = drafter_->stage(s->dwin_, v.reqs[v.n - 1].pos, rows(v.n - 1), s->dfeat_on(drafter_card_), s->feat_ev_on(drafter_card_), se);
+                s->staged_ = drafter_->stage(s->dwin_, v.reqs[stage_i].pos, rows(stage_i), s->dfeat_on(drafter_card_), s->feat_ev_on(drafter_card_), se);
                 if (!se.empty()) return fail(se);
             }
         }
@@ -488,11 +497,13 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     return false;
                 }
             }
+            const size_t n_e = (size_t) lead.g_.n_embd;
             for (int i = 0; i < d->v->n; ++i) {
                 Session* s = static_cast<Session*>(d->v->ss[i]);
+                const size_t r0 = (size_t) d->v->w.segs[(size_t) i].row0;
                 if (!s->engram_project_of(d->il_next, d->v->w.segs[(size_t) i].rows, lead.eng_st_,
                                           s->erow_d_on(d->k, d->card), s->eq8_on(d->k, d->card),
-                                          s->ekv_on(d->k, d->card))) {
+                                          s->ekv_on(d->k, d->card) + r0 * 5 * n_e)) {
                     *d->err = "layer " + std::to_string(d->il_next) + " has no Engram tensors";
                     d->failed = true;
                     return false;
@@ -547,6 +558,36 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
 // A batch window's layers and head on this session's scratch: every row through the mixes, norms, router, experts and
 // head; each segment's attention through its own session's layer ops (its caches, ring and compressor state, the same
 // calls as its solo window of that many rows), its Engram rows and drafter rows into its own buffers.
+bool Session::run_batch_head_packed(const model::BatchView& v, int R, void* st) {
+    const size_t n = (size_t) g_.n_embd;
+    int seg_r0[kMaxRows], seg_nr[kMaxRows];
+    const int ns = std::min(v.n, kMaxRows);
+    for (int i = 0; i < ns; ++i) {
+        seg_r0[i] = v.w.segs[(size_t) i].row0;
+        seg_nr[i] = v.w.segs[(size_t) i].rows;
+    }
+    const prefillp::BatchHeadPlan plan = prefillp::plan_batch_heads(seg_r0, seg_nr, v.head, ns);
+    if (plan.total_head <= 0) {
+        batch_head_approx_ = false;
+        return true;
+    }
+    const float* last_coef = coef_f_[(g_.n_layers - 1) & 1];
+    if (plan.full_contiguous) {
+        hc_pre(x_, last_coef, kHcCoef, R, (int) n, cur_, st);
+        rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+        return run_batch_head(v, R, st);
+    }
+    for (int i = 0; i < ns; ++i) {
+        const int h = v.head[i];
+        if (h <= 0) continue;
+        const size_t src0 = (size_t) plan.src_row0[i];
+        const size_t dst0 = (size_t) plan.head_off[i];
+        hc_pre(x_ + src0 * kHcMult * n, last_coef + src0 * kHcCoef, kHcCoef, h, (int) n, cur_ + dst0 * n, st);
+    }
+    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, plan.total_head, (int) n, g_.rms_eps, normed_, st);
+    return run_batch_head(v, plan.total_head, st);
+}
+
 bool Session::batch_layers(const model::BatchView& v) {
     const size_t n = (size_t) g_.n_embd;
     const int R = v.w.rows;
@@ -554,9 +595,7 @@ bool Session::batch_layers(const model::BatchView& v) {
     if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
     void* st = stream_;
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
-    hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
-    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-    if (!run_batch_head(v, R, st)) return false;
+    if (!run_batch_head_packed(v, R, st)) return false;
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
@@ -582,9 +621,7 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
-    hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
-    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-    if (!run_batch_head(v, R, st)) return false;
+    if (!run_batch_head_packed(v, R, st)) return false;
     op_[(size_t) head_]->end_window();
     return true;   // the leader stays on the head card, where its take and draw are served from
 }

@@ -288,9 +288,10 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
     return true;
 }
 
-bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
+bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err,
+                   bool last_row_only) {
     err_.clear();
-    bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
+    bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out, last_row_only);
     if (ok && drafter_) {
         feat_pos0_ = pos;
         feat_n_ = T;
@@ -335,7 +336,8 @@ void Session::sync_rewind(int64_t pos) {
 }
 
 // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
-bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
+bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out,
+                        bool last_row_only) {
     Ds41Timing& prof = Ds41Timing::get();
     const bool do_prof = prof.enabled && want_out;
     const auto win_t0 = do_prof ? Ds41Timing::Clock::now() : Ds41Timing::Clock::time_point{};
@@ -547,27 +549,30 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         return true;
     }
 
-    // head: collapse with the last FFN's pre-mix, norm, Q6_K output matrix
-    hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);
+    // head: collapse with the last FFN's pre-mix, norm, Q6_K output matrix (final row only for reading windows)
+    const int h_rows = last_row_only ? 1 : T;
+    const size_t h_row0 = (size_t) (T - h_rows);
+    const float* last_coef = coef_f_[(g_.n_layers - 1) & 1];
+    hc_pre(x_ + h_row0 * kHcMult * n, last_coef + h_row0 * kHcCoef, kHcCoef, h_rows, (int) n, cur_, st);
     dump("hc_out", -1, pos, cur_, n * sizeof(float));
-    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
+    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, h_rows, (int) n, g_.rms_eps, normed_, st);
     dump("result_norm", -1, pos, normed_, n * sizeof(float));
     if (do_prof) { prof.us_final_tail += Ds41Timing::since_us(stage_t0); stage_t0 = Ds41Timing::Clock::now(); }
     const DevTensor* head = m_.tensor("output.weight");
     if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
-    if (can_use_vhead(T, logits_out != nullptr)) {
-        kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
+    if (can_use_vhead(h_rows, logits_out != nullptr)) {
+        kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, h_rows, st);
         if (head->type == 30) {
-            kernels::bf16_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(), st);
+            kernels::bf16_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, h_rows, m_.vhead_ws(), st);
         } else {
-            kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(), st);
+            kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, h_rows, m_.vhead_ws(), st);
         }
-        head_vstate_.record(true, T);
+        head_vstate_.record(true, h_rows);
     } else {
-        dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
-        head_vstate_.record(false, T);
+        dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, h_rows, st);
+        head_vstate_.record(false, h_rows);
     }
-    if (T > 1) {
+    if (h_rows > 1) {
         if (draw_kernel_) {
             if (sampling_.n_drawn > 0)
                 DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));

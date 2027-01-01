@@ -502,6 +502,76 @@ int main() {
         CHECK(lend_target_bytes(dl, 642, 0, 0, true) == chunk_bytes(dl, 1024, 642) + kShortMargin + (128ull << 20));
     }
 
+    // Mixed reading+decoding batch folding policy, segment caps, compact head packing, and drafter stage target.
+    {
+        CHECK(prompt_fold_limit(0) == 0);
+        CHECK(prompt_fold_limit(1) == 0);
+        CHECK(prompt_fold_limit(2) == 128);
+        CHECK(prompt_fold_limit(5) == 128);
+        CHECK(prompt_fold_limit(6) == 256);
+        CHECK(prompt_fold_limit(15) == 256);
+        CHECK(prompt_fold_limit(16) == 320);
+        CHECK(prompt_fold_limit(23) == 320);
+        CHECK(prompt_fold_limit(24) == 384);
+        CHECK(prompt_fold_limit(32) == 384);
+
+        CHECK(batch_seg_max_rows(32, 6, 24) == 6);
+        CHECK(batch_seg_max_rows(32, 32, 32) == 32);
+        CHECK(batch_seg_max_rows(32, 16, 8) == 8);
+        CHECK(batch_seg_max_rows(32, 0, 16) == 1);
+
+        // Decoding-only batch -> full_contiguous fast path.
+        {
+            const int r0[] = {0, 6, 12, 18};
+            const int nr[] = {6, 6, 6, 6};
+            const int hd[] = {6, 6, 6, 6};
+            const BatchHeadPlan bp = plan_batch_heads(r0, nr, hd, 4);
+            CHECK(bp.total_rows == 24 && bp.total_head == 24 && bp.full_contiguous);
+            CHECK(bp.head_off[0] == 0 && bp.head_off[3] == 18);
+            CHECK(bp.src_row0[0] == 0 && bp.src_row0[3] == 18);
+        }
+        // Mixed 1 reading (6 rows -> 1 head) + 3 decoding (6 rows each -> 6 heads each).
+        {
+            const int r0[] = {0, 6, 12, 18};
+            const int nr[] = {6, 6, 6, 6};
+            const int hd[] = {1, 6, 6, 6};
+            const BatchHeadPlan bp = plan_batch_heads(r0, nr, hd, 4);
+            CHECK(bp.total_rows == 24 && bp.total_head == 19 && !bp.full_contiguous);
+            CHECK(bp.head_off[0] == 0 && bp.src_row0[0] == 5);
+            CHECK(bp.head_off[1] == 1 && bp.src_row0[1] == 6);
+            CHECK(bp.head_off[2] == 7 && bp.src_row0[2] == 12);
+            CHECK(bp.head_off[3] == 13 && bp.src_row0[3] == 18);
+        }
+        // Mixed decoding + middle reading (head == 0) + decoding.
+        {
+            const int r0[] = {0, 4, 12};
+            const int nr[] = {4, 8, 3};
+            const int hd[] = {4, 0, 3};
+            const BatchHeadPlan bp = plan_batch_heads(r0, nr, hd, 3);
+            CHECK(bp.total_rows == 15 && bp.total_head == 7 && !bp.full_contiguous);
+            CHECK(bp.head_off[0] == 0 && bp.src_row0[0] == 0);
+            CHECK(bp.head_off[1] == 4 && bp.src_row0[1] == 12);
+            CHECK(bp.head_off[2] == 4 && bp.src_row0[2] == 12);
+        }
+        // Reading-only batch with head == 0 skips head completely.
+        {
+            const int r0[] = {0, 6};
+            const int nr[] = {6, 6};
+            const int hd[] = {0, 0};
+            const BatchHeadPlan bp = plan_batch_heads(r0, nr, hd, 2);
+            CHECK(bp.total_rows == 12 && bp.total_head == 0 && !bp.full_contiguous);
+        }
+        // Drafter staging prefers the last decoding segment over a reading segment.
+        {
+            const bool d1[] = {true, false, true, false};
+            CHECK(batch_stage_drafter_seg(d1, 4) == 2);
+            const bool d2[] = {false, false, false};
+            CHECK(batch_stage_drafter_seg(d2, 3) == 2);
+            const bool d3[] = {true, true};
+            CHECK(batch_stage_drafter_seg(d3, 2) == 1);
+        }
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

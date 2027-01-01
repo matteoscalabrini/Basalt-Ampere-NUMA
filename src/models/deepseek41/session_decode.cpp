@@ -130,19 +130,26 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     in_prompt_ = false;
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
     if (!prefillp::may_decode(r.pos, whole_from_)) return {model::Status::Error, kSkippedRows};
+    const int seg_max = prefillp::batch_seg_max_rows(kMaxWindow, m_.max_spec_window(), m_.batch_rows());
     if (r.row_tokens) {
-        if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
+        if (r.n_tokens > seg_max) return {model::Status::Error, "deepseek41: the decode window is too long"};
         std::string err;
         if (!prepare_draw(r, err)) return {model::Status::Error, err};
         if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
         return {};
     }
-    for (int i = 0; i < r.n_tokens; ++i) {
-        const bool last = i + 1 == r.n_tokens;
+    const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
+                         (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
+    const int wmax = can_win ? seg_max : 1;
+    for (int i = 0; i < r.n_tokens;) {
+        const int w = std::min(wmax, r.n_tokens - i);
+        const bool last = i + w == r.n_tokens;
         std::string err;
         if (last && !prepare_draw(r, err)) return {model::Status::Error, err};
-        if (!step(r.tokens + i, 1, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err))
+        if (!step(r.tokens + i, w, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err,
+                  /*last_row_only=*/true))
             return {model::Status::Error, err};
+        i += w;
     }
     return {};
 }
@@ -229,6 +236,7 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     draw_kernel_ = false;
     if (r.sampling != nullptr) {
         sampling_ = *r.sampling;
+        if (!r.row_tokens && r.n_tokens > 1) sampling_.counter += (uint64_t) (r.n_tokens - 1);
     } else {
         sampling_ = kernels::SamplerParams{};
         sampling_.greedy = true;

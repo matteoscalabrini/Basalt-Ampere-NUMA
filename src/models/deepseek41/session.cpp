@@ -203,10 +203,10 @@ bool Session::init_card(int card, std::string& err) {
             ok = ok && w->buf(ws, argmax_workspace_bytes()) && cudaMemset(ws, 0, argmax_workspace_bytes()) == cudaSuccess;
             w->am_ws = ws;
         }
-        for (size_t k = 0; ok && k < en.layers.size(); ++k) {   // a segment's Engram rows at a time (at most W)
+        for (size_t k = 0; ok && k < en.layers.size(); ++k) {   // all segments' Engram KV rows across a batch window
             float* kv = nullptr;
             uint8_t* q = nullptr;
-            ok = w->buf(kv, 5 * n * W) && w->buf(q, kernels::native_q8_1_bytes((int) cols, W));
+            ok = w->buf(kv, 5 * n * std::max(B, W)) && w->buf(q, kernels::native_q8_1_bytes((int) cols, W));
             w->ekv.push_back(kv);
             w->eq8.push_back(q);
         }
