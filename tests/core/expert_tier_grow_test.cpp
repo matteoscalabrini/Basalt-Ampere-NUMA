@@ -305,7 +305,7 @@ int main() {
                 CHECK(tier.lookup(0, ids, 2, lk, err));
                 tier.promote(0, lk);
                 tier.mark_gap(nullptr);
-                tier.pump(0, 0);
+                if (r == 0) tier.pump(0, 0);
             }
             fail_event_sync = 2;
             CHECK(!tier.lookup(0, ids, 2, lk, err) && tier.tier_failed() && fail_event_sync == 0);
