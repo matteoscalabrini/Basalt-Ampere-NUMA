@@ -132,11 +132,10 @@ scatter_attn_q8_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst0, 
         const int gloc = g - rank * G;
         const int dst_idx = (t * G + gloc) * kAttnQ8GroupVecs + v;
         const uint4 val = src[idx];
-        if (rank == 0) {
-            dst0[dst_idx] = val;
-        } else {
-            static_cast<uint4*>(dst_peers.p[rank - 1])[dst_idx] = val;
-        }
+        static_assert(kMaxTpPeers == 3, "scatter_attn_q8_kernel covers all TP peer slots");
+        uint4* dst = rank == 0 ? dst0
+                   : static_cast<uint4*>(rank == 1 ? dst_peers.p[0] : (rank == 2 ? dst_peers.p[1] : dst_peers.p[2]));
+        dst[dst_idx] = val;
     }
 }
 

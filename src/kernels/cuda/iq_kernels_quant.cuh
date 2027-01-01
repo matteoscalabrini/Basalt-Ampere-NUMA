@@ -73,6 +73,22 @@ struct Q8PushDsts {
     void* p[kMax];
 };
 
+__device__ __forceinline__ void* q8_push_dst_at(const Q8PushDsts& dst, int d) {
+    static_assert(Q8PushDsts::kMax == 10, "q8_push_dst_at covers all Q8PushDsts slots");
+    switch (d) {
+        case 0: return dst.p[0];
+        case 1: return dst.p[1];
+        case 2: return dst.p[2];
+        case 3: return dst.p[3];
+        case 4: return dst.p[4];
+        case 5: return dst.p[5];
+        case 6: return dst.p[6];
+        case 7: return dst.p[7];
+        case 8: return dst.p[8];
+        default: return dst.p[9];
+    }
+}
+
 // Fused Q8_1 quantization + parallel coalesced 16-byte (uint4) broadcast to local VRAM, peer GPUs, and/or mapped host.
 // Each 128-thread CTA (4 warps) produces 4 block_q8_1 = 144 bytes = 9 uint4s in shared memory, then all 4 warps write
 // disjoint destinations in parallel via 9 coalesced uint4 stores (zero local HBM readback, 1 launch instead of 3).
@@ -95,7 +111,7 @@ __global__ void __launch_bounds__(128) quantize_q8_1_push_p2p_kernel(const float
     if (lane < 9) {
         const uint4 v = sv[lane];
         for (int d = warp; d < n_out; d += 4) {
-            reinterpret_cast<uint4*>(dst.p[d])[vec_base + lane] = v;
+            reinterpret_cast<uint4*>(q8_push_dst_at(dst, d))[vec_base + lane] = v;
         }
     }
 }
