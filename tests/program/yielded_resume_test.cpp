@@ -55,6 +55,13 @@ struct YieldSession final : basalt::model::ModelSession {
     int mixed_batch_calls = 0;
     int max_batch_rows_seen = 0;
     int max_reading_rows_seen = 0;
+    bool* shared_tier_lent = nullptr;
+    int* shared_tier_lends = nullptr;
+    int* shared_tier_reclaims = nullptr;
+    bool follow_flag = false;
+    bool refuse_kv = false;
+    struct ChunkMeta { int64_t pos; int n; bool more; bool between; bool queued_more; };
+    std::vector<ChunkMeta> chunk_meta;
     bool leaves_rows = true;
     int64_t whole_from = 0;
     int64_t pos_held = 0;
@@ -100,6 +107,17 @@ struct YieldSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
+    void admissions_follow(bool more) override { follow_flag = more; }
+    void end_prompt() override {
+        if (shared_tier_lent && !follow_flag && *shared_tier_lent) {
+            *shared_tier_lent = false;
+            if (shared_tier_reclaims) ++(*shared_tier_reclaims);
+        }
+    }
+    basalt::model::Result kv_back(int64_t) override {
+        if (refuse_kv) return {basalt::model::Status::Refused, "injected pool refusal"};
+        return {};
+    }
 
     bool can_resume(int64_t pos, int64_t stop) const override {
         return pos == 0 || pos >= whole_from || (pos >= pos_held && stop - kWindow >= whole_from);
@@ -116,8 +134,17 @@ struct YieldSession final : basalt::model::ModelSession {
         if (leaves_rows && r.rows_after > 0)
             whole_from = std::max<int64_t>(stop - kWindow, 0);
         pos_held = r.pos + r.n_tokens;
+        if (shared_tier_lent && !*shared_tier_lent) {
+            *shared_tier_lent = true;
+            if (shared_tier_lends) ++(*shared_tier_lends);
+        }
         chunks.emplace_back(r.pos, r.n_tokens);
+        chunk_meta.push_back({r.pos, r.n_tokens, r.more, r.between, r.queued_more});
         if (on_chunk) on_chunk(r.pos, r.n_tokens);
+        if (shared_tier_lent && !r.more && !r.queued_more && *shared_tier_lent) {
+            *shared_tier_lent = false;
+            if (shared_tier_reclaims) ++(*shared_tier_reclaims);
+        }
         return {};
     }
 
@@ -573,6 +600,178 @@ int main() {
         CHECK(!h.sessions[3]->chunks.empty());
         CHECK(h.rt->bs[3].pend.empty());
         h.finish_slots(64);
+    }
+
+    // 6. PrefillRequest::queued_more signaling and airtight kept-prompt reclaim across STOP/timeout/BWAIT/non-request/fold.
+    {
+        // 6a. Multi-chunk prompt continuing between chunks sets queued_more=true on chunk 1 and false on final chunk.
+        bool lent = false;
+        int lends = 0, reclaims = 0;
+        Harness h(2, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->grid = 128;
+            s->shared_tier_lent = &lent;
+            s->shared_tier_lends = &lends;
+            s->shared_tier_reclaims = &reclaims;
+        }
+        h.admit_handle(0, h.hold(std::vector<int32_t>(64, 1)), false, 64);
+        CHECK(!lent);
+        h.sessions[1]->chunk_meta.clear();
+        lends = 0; reclaims = 0;
+        h.admit_handle(1, h.hold(std::vector<int32_t>(300, 2)), false, 4);
+        CHECK(h.sessions[1]->chunk_meta.size() >= 2);
+        CHECK(h.sessions[1]->chunk_meta.front().more && h.sessions[1]->chunk_meta.front().between &&
+              h.sessions[1]->chunk_meta.front().queued_more);
+        CHECK(!h.sessions[1]->chunk_meta.back().more && !h.sessions[1]->chunk_meta.back().queued_more);
+        CHECK(!lent && lends == 1 && reclaims == 1);
+        h.finish_slots(128);
+    }
+    {
+        // 6b. Back-to-back queued prompts (more=1 -> next BGEN) keep tier open with 1 lend total, then reclaim cleanly.
+        bool lent = false;
+        int lends = 0, reclaims = 0;
+        Harness h(2, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->grid = 512;
+            s->shared_tier_lent = &lent;
+            s->shared_tier_lends = &lends;
+            s->shared_tier_reclaims = &reclaims;
+        }
+        h.admit_handle(0, h.hold(std::vector<int32_t>(200, 3)), /*more=*/true, 4);
+        CHECK(h.sessions[0]->chunk_meta.size() == 1 && h.sessions[0]->chunk_meta[0].queued_more);
+        CHECK(lent && lends == 1 && reclaims == 0);
+        h.admit_handle(1, h.hold(std::vector<int32_t>(200, 4)), /*more=*/false, 4);
+        CHECK(h.sessions[1]->chunk_meta.size() == 1 && !h.sessions[1]->chunk_meta[0].queued_more);
+        CHECK(!lent && lends == 1 && reclaims == 1);
+        h.finish_slots(64);
+    }
+    {
+        // 6c. Another BGEN already queued in in_lines (even without more=1) sets queued_more=true.
+        bool lent = false;
+        int lends = 0, reclaims = 0;
+        Harness h(2, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->grid = 512;
+            s->shared_tier_lent = &lent;
+            s->shared_tier_lends = &lends;
+            s->shared_tier_reclaims = &reclaims;
+        }
+        const uint64_t h0 = h.hold(std::vector<int32_t>(200, 5));
+        const uint64_t h1 = h.hold(std::vector<int32_t>(200, 6));
+        {
+            std::lock_guard<std::mutex> lk(h.rt->in_mu);
+            h.rt->in_lines.push_back("BGEN 0 4 #" + std::to_string(h0));
+            h.rt->in_lines.push_back("BGEN 1 4 #" + std::to_string(h1));
+        }
+        CHECK(h.rt->dispatch() == Flow::next);
+        CHECK(h.sessions[0]->chunk_meta.size() == 1 && h.sessions[0]->chunk_meta[0].queued_more);
+        CHECK(lent && lends == 1 && reclaims == 0);
+        CHECK(h.rt->dispatch() == Flow::next);
+        CHECK(h.sessions[1]->chunk_meta.size() == 1 && !h.sessions[1]->chunk_meta[0].queued_more);
+        CHECK(!lent && lends == 1 && reclaims == 1);
+        h.finish_slots(64);
+    }
+    {
+        // 6d. admit_hold (more=1) timeout: dispatch() reclaims kept prompt BEFORE next_batch_window().
+        bool lent = false;
+        int lends = 0, reclaims = 0;
+        Harness h(2, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->grid = 512;
+            s->shared_tier_lent = &lent;
+            s->shared_tier_lends = &lends;
+            s->shared_tier_reclaims = &reclaims;
+        }
+        h.admit_handle(0, h.hold(std::vector<int32_t>(200, 7)), /*more=*/true, 4);
+        CHECK(lent && lends == 1 && reclaims == 0);
+        // No second prompt arrives: dispatch() waits kAdmitHoldMs, times out, reclaims tier, runs batch window.
+        CHECK(h.rt->dispatch() == Flow::next);
+        CHECK(!lent && reclaims == 1);
+        h.finish_slots(64);
+    }
+    {
+        // 6e. Mid-chunk STOP on more=1 request reclaims tier cleanly.
+        bool lent = false;
+        int lends = 0, reclaims = 0;
+        Harness h(2, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->grid = 512;
+            s->shared_tier_lent = &lent;
+            s->shared_tier_lends = &lends;
+            s->shared_tier_reclaims = &reclaims;
+        }
+        h.sessions[0]->on_chunk = [&](int64_t, int) { h.rt->stop_req.store(true); };
+        h.admit_handle(0, h.hold(std::vector<int32_t>(200, 8)), /*more=*/true, 4);
+        CHECK(!lent && lends == 1 && reclaims == 1);
+    }
+    {
+        // 6f. Follow-up BWAIT (kv_back Refused) reclaims tier kept by previous more=1 request.
+        bool lent = false;
+        int lends = 0, reclaims = 0;
+        Harness h(2, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->grid = 512;
+            s->shared_tier_lent = &lent;
+            s->shared_tier_lends = &lends;
+            s->shared_tier_reclaims = &reclaims;
+        }
+        h.admit_handle(0, h.hold(std::vector<int32_t>(200, 9)), /*more=*/true, 4);
+        CHECK(lent && lends == 1 && reclaims == 0);
+        h.sessions[1]->refuse_kv = true;
+        h.admit_handle(1, h.hold(std::vector<int32_t>(200, 10)), /*more=*/false, 4);
+        CHECK(!lent && reclaims == 1);
+        h.finish_slots(64);
+    }
+    {
+        // 6g. Non-request control command (BSTOP) after more=1 reclaims tier cleanly.
+        bool lent = false;
+        int lends = 0, reclaims = 0;
+        Harness h(2, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->grid = 512;
+            s->shared_tier_lent = &lent;
+            s->shared_tier_lends = &lends;
+            s->shared_tier_reclaims = &reclaims;
+        }
+        h.admit_handle(0, h.hold(std::vector<int32_t>(200, 11)), /*more=*/true, 4);
+        CHECK(lent && lends == 1 && reclaims == 0);
+        {
+            std::lock_guard<std::mutex> lk(h.rt->in_mu);
+            h.rt->in_lines.push_back("BSTOP 0");
+        }
+        CHECK(h.rt->dispatch() == Flow::next);
+        CHECK(!lent && reclaims == 1);
+        h.finish_slots(64);
+    }
+    {
+        // 6h. Follow-up folded request (<= fold_max, skips prefill_chunk) reclaims tier kept by previous slot.
+        bool lent = false;
+        int lends = 0, reclaims = 0;
+        Harness h(2, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->grid = 512;
+            s->fold_win = 16;
+            s->fold_max = 384;
+            s->max_win = 6;
+            s->batch_cap = 32;
+            s->shared_tier_lent = &lent;
+            s->shared_tier_lends = &lends;
+            s->shared_tier_reclaims = &reclaims;
+        }
+        h.admit_handle(0, h.hold(std::vector<int32_t>(400, 12)), /*more=*/true, 64);
+        CHECK(lent && lends == 1 && reclaims == 0);
+        h.admit_handle(1, h.hold(std::vector<int32_t>(257, 13)), /*more=*/false, 4);
+        CHECK(h.sessions[1]->chunks.empty());
+        CHECK(!lent && reclaims == 1);
+        h.finish_slots(128);
     }
 
     if (g_fail) {

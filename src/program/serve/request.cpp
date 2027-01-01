@@ -9,7 +9,8 @@ Flow Request::execute() {
         Runtime& r;
         ~Scope() { r.solo_out = nullptr; r.solo_busy = false; r.park_keep = -1; }
     } scope{runtime_};
-    auto finish_request = [&](Flow flow) -> Flow {
+    auto finish_request = [&](Flow flow, bool completed) -> Flow {
+        if (!completed || flow != Flow::next) runtime_.release_kept_prompt();
         if (flow == Flow::next) {
             runtime_.admit_slot = -1;
             if (!leave_in_slot()) {
@@ -24,12 +25,12 @@ Flow Request::execute() {
         }
         return flow;
     };
-    if (const Flow flow = parse(); flow != Flow::proceed) return finish_request(flow);
-    if (const Flow flow = prepare_prompt(); flow != Flow::proceed) return finish_request(flow);
-    if (const Flow flow = restore(); flow != Flow::proceed) return finish_request(flow);
-    if (const Flow flow = read_prompt(); flow != Flow::proceed) return finish_request(flow);
-    if (const Flow flow = decode(); flow != Flow::proceed) return finish_request(flow);
-    return finish_request(complete());
+    if (const Flow flow = parse(); flow != Flow::proceed) return finish_request(flow, false);
+    if (const Flow flow = prepare_prompt(); flow != Flow::proceed) return finish_request(flow, false);
+    if (const Flow flow = restore(); flow != Flow::proceed) return finish_request(flow, false);
+    if (const Flow flow = read_prompt(); flow != Flow::proceed) return finish_request(flow, false);
+    if (const Flow flow = decode(); flow != Flow::proceed) return finish_request(flow, false);
+    return finish_request(complete(), true);
 }
 
 }  // namespace basalt::program::serve

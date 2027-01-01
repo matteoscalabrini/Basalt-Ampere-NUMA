@@ -187,6 +187,7 @@ struct PrefillRequest : PrefillCallbacks {
                                          ///< leave them part of the card
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
+    bool queued_more = false;            ///< another chunk (between chunks) or queued admission follows: workspaces may stay open until end_prompt()
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)

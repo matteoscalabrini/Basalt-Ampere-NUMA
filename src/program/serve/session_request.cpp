@@ -220,6 +220,7 @@ Flow SessionRequest::load_disk(const basalt::core::ConversationStore::Match& m, 
     const int active = rt_.active_slot();
     if (!rt_.batch_running() || ((size_t) active < runtime_.bs.size() && runtime_.bs[(size_t) active].active))
         return Request::load_disk(m, bytes, in_files, out, error, ok);
+    runtime_.release_kept_prompt();   // running slots will decode beside this disk read
     runtime_.disk.touch(m);   // the load holds the entry once it has begun; until then the windows evict it last
     // What the windows park in RAM leaves room for the image being read.  A chain they would trim keeps the checkpoint
     // this request may resume from until the read is in.
@@ -356,9 +357,22 @@ void SessionRequest::prompt_sfx_end() {
 }
 
 Flow SessionRequest::prompt_end() {
-    rt_.session().admissions_follow(runtime_.admit_hold);
-    rt_.session().end_prompt();
-    rt_.session().admissions_follow(false);
+    const bool follow = !runtime_.halted() && !cancelled && yielded_at < 0 &&
+                        (runtime_.admit_hold || runtime_.has_queued_request());
+    if (follow) {
+        rt_.session().admissions_follow(true);
+        rt_.session().end_prompt();
+        rt_.session().admissions_follow(false);
+    } else {
+        const int active = rt_.active_slot();
+        const bool already = std::find(runtime_.prompt_kept_slots.begin(), runtime_.prompt_kept_slots.end(),
+                                       active) != runtime_.prompt_kept_slots.end();
+        runtime_.release_kept_prompt();
+        if (!already) {
+            rt_.session().admissions_follow(false);
+            rt_.session().end_prompt();
+        }
+    }
     return Flow::proceed;
 }
 

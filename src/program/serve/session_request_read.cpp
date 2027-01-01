@@ -260,6 +260,8 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.images = spans.data();
             pr.n_images = (int) spans.size();
             pr.others = rt_.batch_running();
+            pr.queued_more = !runtime_.halted() && (pr.more || runtime_.admit_hold || runtime_.has_queued_request());
+            if (pr.queued_more) runtime_.note_kept_prompt(rt_.active_slot());
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
@@ -313,6 +315,8 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
+            pr.queued_more = !runtime_.halted() && (pr.more || runtime_.admit_hold || runtime_.has_queued_request());
+            if (pr.queued_more) runtime_.note_kept_prompt(rt_.active_slot());
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -346,6 +350,8 @@ Flow SessionRequest::read_to(int64_t to) {
             }
         }
         if (r.status == basalt::model::Status::Refused) {   // no room for this prompt: the engine serves on
+            runtime_.release_kept_prompt();
+            rt_.session().admissions_follow(false);
             rt_.session().end_prompt();
             // beside running slots the room comes back when one ends: the admission waits for it (BWAIT, as admit_room's)
             if (runtime_.admit_slot >= 0 && rt_.batch_running()) {
@@ -360,6 +366,9 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::next;
         }
         if (!r.ok()) {
+            runtime_.release_kept_prompt();
+            rt_.session().admissions_follow(false);
+            rt_.session().end_prompt();
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
@@ -476,6 +485,8 @@ bool SessionRequest::yield_admission() {
     yielded_at = at;
     yielded_slot = b;
     cancelled = true;
+    runtime_.release_kept_prompt();
+    rt_.session().admissions_follow(false);
     rt_.session().end_prompt();
     basalt::log::info("basalt serve", "slot %d's read gives way at %lld of %lld tokens", b, (long long) at, (long long) n);
     return true;
@@ -513,7 +524,9 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
     // Return any open prompt-path cache loan before running verifier windows (mirrors slot_read's read_window path),
     // so folded prompt tail tokens run with the full resident expert cache instead of spilling to the doorbell graph.
     mark_first_phase(FirstTokenTiming::Other);
-    if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
+    runtime_.release_kept_prompt();
+    rt_.session().admissions_follow(false);
+    rt_.session().end_prompt();
     mark_first_phase(FirstTokenTiming::PromptEnd);
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);

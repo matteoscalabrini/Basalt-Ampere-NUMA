@@ -119,6 +119,12 @@ struct StayAwakeSyncSteps {
 };
 
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
+inline bool is_request_line(const std::string& line) {
+    return line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 ||
+           line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0 ||
+           line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0;
+}
+
 class Runtime {
 public:
     Runtime(basalt::program::CommonOptions& options, basalt::core::ModelFile& file, std::string& error, const int64_t& vocab,
@@ -676,6 +682,11 @@ public:
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};
     static constexpr int kAdmitHoldMs = 20;
+    /// Slots whose session kept a prompt workspace open across a queued follow-up admission.
+    std::vector<int> prompt_kept_slots{};
+    void note_kept_prompt(int slot);
+    bool has_queued_request();
+    void release_kept_prompt();
     // a slot's conversation held in RAM (`hold_slot`) while its KV cells back the request that continues it, when the
     // two do not fit side by side; copy_from_slot restores from it
     struct SlotHeld {

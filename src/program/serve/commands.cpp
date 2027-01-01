@@ -49,12 +49,31 @@ void drop_gent_ref(Runtime& rt, const char* tail) {
     rt.gent_ids.erase((uint64_t) seq);
 }
 
-bool is_request_line(const std::string& line) {
-    return line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 ||
-           line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0 ||
-           line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0;
-}
 }  // namespace
+
+void Runtime::note_kept_prompt(int slot) {
+    if (slot < 0) return;
+    if (std::find(prompt_kept_slots.begin(), prompt_kept_slots.end(), slot) == prompt_kept_slots.end())
+        prompt_kept_slots.push_back(slot);
+}
+
+bool Runtime::has_queued_request() {
+    std::lock_guard<std::mutex> lk(in_mu);
+    for (const std::string& l : in_lines)
+        if (is_request_line(l)) return true;
+    return false;
+}
+
+void Runtime::release_kept_prompt() {
+    if (prompt_kept_slots.empty()) return;
+    std::vector<int> slots;
+    slots.swap(prompt_kept_slots);
+    for (const int slot : slots) {
+        auto& s = slot_session(slot);
+        s.admissions_follow(false);
+        s.end_prompt();
+    }
+}
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
     const uint8_t* p = (const uint8_t*) data;
@@ -167,6 +186,7 @@ Flow Runtime::dispatch() {
         int hold_r = 0;
         if (admit_hold) hold_r = next_line_within(line, kAdmitHoldMs);
         if (hold_r < 0) {
+            release_kept_prompt();
             if (!drain_split_pipeline()) return Flow::error;
             basalt::log::info("basalt serve", "input pipe closed");
             return Flow::quit;
@@ -178,6 +198,7 @@ Flow Runtime::dispatch() {
         }
         admit_hold = admit_hold && held;
         if (!held && !try_next_line(line)) {
+            release_kept_prompt();
             if (stdin_lost.load()) {
                 if (!drain_split_pipeline()) return Flow::error;
                 basalt::log::info("basalt serve", "input pipe closed");
@@ -209,6 +230,7 @@ Flow Runtime::dispatch() {
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
+        if (!has_queued_request()) release_kept_prompt();
         if (!asleep) {
             vram_commit_sweep();
             kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
@@ -217,6 +239,7 @@ Flow Runtime::dispatch() {
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = try_next_line(line), parking = true;
+        if (!got || !is_request_line(line)) release_kept_prompt();
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
         if (!got && !asleep) expire_idle_conversations();   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
@@ -259,6 +282,7 @@ Flow Runtime::dispatch() {
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
     finish_park_prefault(true);
+    if (!is_request_line(line)) release_kept_prompt();
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {
@@ -370,6 +394,7 @@ Flow Runtime::dispatch() {
         char* e1 = nullptr;
         const long b = std::strtol(line.c_str() + (simg ? 6 : 5), &e1, 10);
         if (!slot0_solo() || bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || e1 == line.c_str() + (simg ? 6 : 5)) {
+            release_kept_prompt();
             drop_gent_ref(*this, e1);
             std::printf("ERR SGEN: no such free slot or slot 0 is not the solo session\n");
             std::fflush(stdout);
@@ -385,6 +410,7 @@ Flow Runtime::dispatch() {
         char* e2 = nullptr;
         const long long mn = std::strtoll(e1, &e2, 10);
         if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+            release_kept_prompt();
             drop_gent_ref(*this, e2);
             std::printf("ERR BGEN: no such free slot (%d slots) or a bad max_new\n", o.batch);
             std::fflush(stdout);
@@ -403,7 +429,11 @@ Flow Runtime::dispatch() {
     const BusyScope busy_scope("request");
     const BusyClock busy(busy_s, busy_on, busy_from);
     const Flow flow = run_request();
-    if (flow == Flow::next && !batch_on()) slot_session(0).between_requests();
+    if (flow != Flow::next) release_kept_prompt();
+    if (flow == Flow::next && !batch_on()) {
+        if (!has_queued_request()) release_kept_prompt();
+        slot_session(0).between_requests();
+    }
     return flow;
 }
 
