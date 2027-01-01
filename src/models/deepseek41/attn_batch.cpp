@@ -74,9 +74,10 @@ constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
-    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos) : m_(m), g_(m.geo()), c_(c), cap_(cap), max_pos_(max_pos) {}
+    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos)
+        : m_(m), g_(m.geo()), c_(c), dev_(m.device()), cap_(cap), max_pos_(max_pos) {}
     ~Impl() override {
-        core::OnDevice g(m_.device());
+        core::OnDevice g(dev_);
         if (pos_copied_) {
             if (pos_live_) cudaEventSynchronize(pos_copied_);
             cudaEventDestroy(pos_copied_);
@@ -88,6 +89,7 @@ public:
     }
 
     bool init(std::string& err) {
+        cudaGetDevice(&dev_);
         namespace mmq = basalt::prefill::mmq;
         // Unlike the norm and compressor tensors, these five projections go
         // straight to MMQ. Check before quantize selects its activation layout.
@@ -177,6 +179,22 @@ public:
         for (int s0 = 0; s0 < T; s0 += kSub)
             if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(kSub, T - s0), stream, err)) return false;
         return true;
+    }
+
+    void rebind(const AttnCaches& caches) override {
+        detach();
+        c_ = caches;
+    }
+
+    void detach() override {
+        core::OnDevice g(dev_);
+        if (pos_live_) {
+            cudaEventSynchronize(pos_copied_);
+            pos_live_ = false;
+        }
+        c_ = {};
+        chunk_pos0_ = -1;
+        chunk_n_ = 0;
     }
 
 private:
@@ -488,6 +506,7 @@ private:
     const DsModel& m_;
     const Geometry& g_;
     AttnCaches c_;
+    int dev_ = 0;
     int cap_, max_pos_;
     int64_t chunk_pos0_ = -1;
     int chunk_n_ = 0;

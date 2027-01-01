@@ -119,6 +119,7 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 DsModel::DsModel() = default;
 
 DsModel::~DsModel() {
+    clear_shared_prefill();
     tp_attn_.reset();
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));

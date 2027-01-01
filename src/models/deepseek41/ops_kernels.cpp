@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/tp_attn.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
@@ -8,8 +9,8 @@
 namespace basalt::models::deepseek41 {
 
 KernelOps::~KernelOps() {
+    close_batch();
     core::OnDevice here(dev_);
-    batch_.reset();
     for (cudaEvent_t e : br_ev_)
         if (e) cudaEventDestroy(e);
     for (cudaStream_t s : br_)
@@ -281,8 +282,8 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
 }
 
 bool KernelOps::open_batch(int max_tokens, std::string& err) {
+    close_batch();
     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
-    batch_.reset();
     if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0) {
         if (!tp->open_prefill(err)) return false;
     }
@@ -296,18 +297,42 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[0] = freq_[0];
     c.freq[1] = freq_[1];
     c.rope = rope_;
-    batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
-    if (!batch_) {
-        if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0) tp->close_prefill();
+    auto& shared = m_.shared_attn_batch(card_);
+    int& shared_cap = m_.shared_attn_batch_cap(card_);
+    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens);
+    const bool shared_idle = !shared || shared.use_count() == 1;
+    if (cacheable && shared && shared_idle && shared_cap >= max_tokens) {
+        shared->rebind(c);
+        batch_ = shared;
+        return true;
+    }
+    if (shared && shared_idle) {
+        shared.reset();
+        shared_cap = 0;
+    }
+    std::shared_ptr<AttnBatch> fresh = make_attn_batch(m_, c, max_tokens, ctx_, err);
+    if (!fresh) {
+        if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0 && !m_.shared_prefill()) tp->close_prefill();
         return false;
     }
+    if (cacheable && !shared) {
+        shared = fresh;
+        shared_cap = max_tokens;
+    }
+    batch_ = std::move(fresh);
     return true;
 }
 
 void KernelOps::close_batch() {
     core::OnDevice here(dev_);
+    const bool owned_shared = batch_ && batch_ == m_.shared_attn_batch(card_);
+    if (batch_) batch_->detach();
     batch_.reset();
-    if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0) tp->close_prefill();
+    if (owned_shared && !m_.shared_prefill()) {
+        m_.shared_attn_batch(card_).reset();
+        m_.shared_attn_batch_cap(card_) = 0;
+    }
+    if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0 && !m_.shared_prefill()) tp->close_prefill();
 }
 
 bool KernelOps::prepare_tp_attn(int il, int T, bool& use_win_out, std::string& err, bool force_single) {
@@ -602,6 +627,18 @@ std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err
     auto o = std::make_unique<KernelOps>(model, card);
     if (!o->init(extra_fixed, err)) return nullptr;
     return o;
+}
+
+void DsModel::clear_shared_prefill() const {
+    shared_prefill_.reset();
+    for (int c = 0; c < 2; ++c) {
+        if (shared_attn_batch_[(size_t) c]) {
+            core::OnDevice here(card_device(c));
+            shared_attn_batch_[(size_t) c].reset();
+        }
+        shared_attn_batch_cap_[(size_t) c] = 0;
+    }
+    if (tp_attn_) tp_attn_->close_prefill();
 }
 
 uint64_t DsModel::session_bytes() const { return staged_bytes(expert_staging(*this)); }
