@@ -474,8 +474,20 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
+                        // Verify numa_job_max_t enables native wide sparse_down on gateless MXFP4 and rejects gated.
+                        {
+                            const char* we = std::getenv("BASALT_MXFP4_WIDE_T");
+                            const int want_max = (!we || we[0] != '0') ? cpu::kJobMaxT : cpu::MAXT;
+                            const int got_s = npool.numa_job_max_t(sf, true);
+                            const int got_g = npool.numa_job_max_t(nf, true);
+                            if (got_s != want_max || got_g != cpu::MAXT) {
+                                std::printf("FAIL: numa_job_max_t sparse_down workers=%d sf=%d(want %d) nf=%d(want %d)\n",
+                                            cfg_workers[ci], got_s, want_max, got_g, cpu::MAXT);
+                                ++bad;
+                            }
+                        }
                         // Poison expert 1's sparse shard, mark dirty, and submit a WIDE nt=16 sparse batch:
-                        // must split to <=8 sparse mode-10 jobs, refresh in column-major layout, and match sref bitwise.
+                        // runs natively in mode 10, refreshes in column-major layout, and matches sref bitwise.
                         for (int g = 0; g < G; ++g) std::memset(sshards[1][(size_t) g].data(), 0x5A, sshards[1][(size_t) g].size());
                         uint8_t sdirty = 1;
                         std::vector<float> sgot(2 * 16 * (size_t) nH, -99.f);

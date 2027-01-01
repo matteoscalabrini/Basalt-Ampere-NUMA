@@ -1501,19 +1501,17 @@ int ExpertPool::numa_job_max_t(const NativeFmt& f, bool sparse_down) const {
         const char* e = std::getenv("BASALT_MXFP4_WIDE_T");
         return !e || e[0] != '0';
     }();
-    static const bool sparse_down_opt = [] {
-        const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
-        return e && e[0] == '1';
-    }();
-    if (!wide_opt || sparse_down || numa_G_ < 2 || tune_low_ != 0 ||
+    if (!wide_opt || numa_G_ < 2 || tune_low_ != 0 ||
         f.gu_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.d_act != GGML_TYPE_Q8_0 ||
         f.n_ffk != f.n_ff || (f.n_ff % numa_G_ != 0) || ((f.n_ff / numa_G_) % 32 != 0) ||
         (f.n_embd % numa_G_ != 0) || !mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         return MAXT;
     }
-    const int g_d = (int) f.n_embd / numa_G_;
-    if (sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() && mxfp4_sparse_down_fits(g_d, (int) f.n_ff)) {
-        return MAXT;
+    if (sparse_down) {
+        const int g_d = (int) f.n_embd / numa_G_;
+        if (!(f.relu2_cap > 0.f) || !cpu_avx2_ok() || !mxfp4_sparse_down_fits(g_d, (int) f.n_ff)) {
+            return MAXT;
+        }
     }
     return kJobMaxT;
 }
