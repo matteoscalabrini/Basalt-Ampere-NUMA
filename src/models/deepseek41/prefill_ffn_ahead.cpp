@@ -527,24 +527,21 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     const int job_max_t = (numa_cpu && tier_->pool()) ? tier_->pool()->numa_job_max_t(tier_->fmt(tl), tier_->numa_sparse_down())
                                                       : kernels::cpu::MAXT;
     std::vector<int32_t> tok_row((size_t) T, -1);
-    for (int c = 1; !skip_cpu && c <= max_c; ++c) {
-        const int jobs_needed = (c + job_max_t - 1) / job_max_t;
-        for (int e : used) {
-            const core::ExpertTier::Source src = tier_->locate(tl, e);
-            if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
-            if (numa_cpu && tier_->numa_slot(tl, e) < 0) continue;
-            const int rows = (int) cpu.pair.size();
-            if (numa_cpu) {
-                if (cpu_exp >= max_cpu_exp || rows + c > host.share_rows ||
-                    (int) cpu.jobs.size() + jobs_needed > 2 * kernels::cpu::ExpertPool::kMaxSplitMulti)
-                    break;
-            } else {
-                if (rows + c > pinned - (int) cpu.jobs.size() - 1 || rows + c > host.share_rows) break;
-            }
-            cpu.add(g_, host, src.pinned, by[(size_t) e], tok_row, numa_cpu ? tier_ : nullptr, tl, e);
-            stays[(size_t) e] = 1;
-            ++cpu_exp;
-        }
+    // Experts already copied early to GPU stay on the card; reproducible mode ignores early copies.
+    const prefillp::EarlyExperts* early = il == early_layer_ && !m_.tiers().reproducible ? &early_ : nullptr;
+    const std::vector<int> cpu_take = skip_cpu ? std::vector<int>{}
+        : numa_cpu
+            ? prefillp::cpu_numa_experts(used, by, max_cpu_exp, host.share_rows, max_c,
+                  2 * kernels::cpu::ExpertPool::kMaxSplitMulti, job_max_t, early, [&](int e) -> const uint8_t* {
+                      return (stays[(size_t) e] || tier_->numa_slot(tl, e) < 0) ? nullptr : tier_->locate(tl, e).pinned;
+                  })
+            : prefillp::cpu_small_experts(used, by, pinned, host.share_rows, max_c, early, [&](int e) -> const uint8_t* {
+                  return stays[(size_t) e] ? nullptr : tier_->locate(tl, e).pinned;
+              });
+    for (int e : cpu_take) {
+        cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row, numa_cpu ? tier_ : nullptr, tl, e);
+        stays[(size_t) e] = 1;
+        ++cpu_exp;
     }
     if (numa_cpu && tl == 0 && cpu_exp > 0) {
         static int last_logged_T = 0;

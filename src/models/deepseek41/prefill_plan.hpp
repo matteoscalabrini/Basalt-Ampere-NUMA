@@ -100,6 +100,12 @@ struct EarlyExperts {
             if (!slots[i].src) slots[i].dst = spare[--n];
         }
     }
+    bool staged(int e, const uint8_t* pinned) const {
+        if (!pinned) return false;
+        for (const Slot& s : slots)
+            if (s.expert == e && s.src == pinned) return true;
+        return false;
+    }
 };
 
 /// The model sizes the prompt workspaces depend on.
@@ -407,6 +413,73 @@ inline StqPeerConfig stq_peer_pick_config(const StqPeerDims& d, uint64_t avail, 
 inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
     const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows);
     return fp > 0 ? fp + kStqPeerSlackBytes + kStqPeerTierSlackBytes : 0;
+}
+
+/// The experts the CPU takes from a chunk by the fixed rule: RAM experts (`ram(e)` is the blob, or null), the fewest
+/// rows first, up to `most` rows each and `row_cap` in all, with at least as many of the `pinned` RAM experts left for
+/// the bus as the CPU has rows. Experts whose early H2D copy is in flight in `early` (null: none / reproducible) stay
+/// with the card.
+template <class Ram>
+inline std::vector<int> cpu_small_experts(const std::vector<int>& used, const std::vector<std::vector<int32_t>>& by,
+                                          int pinned, int row_cap, int most, const EarlyExperts* early, Ram ram) {
+    std::vector<int> take;
+    int rows = 0;
+    for (int c = 1; c <= most; ++c) {
+        for (int e : used) {
+            if ((int) by[(size_t) e].size() != c) continue;
+            const uint8_t* const src = ram(e);
+            if (!src || (early && early->staged(e, src))) continue;
+            if (rows + c > pinned - (int) take.size() - 1 || rows + c > row_cap) break;
+            take.push_back(e);
+            rows += c;
+        }
+    }
+    return take;
+}
+
+/// NUMA co-exec CPU expert selection: fewest rows first up to `most` rows each, respecting `max_experts`, `row_cap`,
+/// and `max_jobs` (each expert split into ceil(c / job_max_t) jobs), skipping experts whose early H2D copy is in flight.
+template <class Ram>
+inline std::vector<int> cpu_numa_experts(const std::vector<int>& used, const std::vector<std::vector<int32_t>>& by,
+                                         int max_experts, int row_cap, int most, int max_jobs, int job_max_t,
+                                         const EarlyExperts* early, Ram ram) {
+    std::vector<int> take;
+    if (max_experts <= 0 || row_cap <= 0 || most <= 0 || max_jobs <= 0 || job_max_t <= 0) return take;
+    int rows = 0;
+    int jobs = 0;
+    for (int c = 1; c <= most; ++c) {
+        const int jobs_needed = (c + job_max_t - 1) / job_max_t;
+        for (int e : used) {
+            if ((int) by[(size_t) e].size() != c) continue;
+            const uint8_t* const src = ram(e);
+            if (!src || (early && early->staged(e, src))) continue;
+            if ((int) take.size() >= max_experts || rows + c > row_cap || jobs + jobs_needed > max_jobs) break;
+            take.push_back(e);
+            rows += c;
+            jobs += jobs_needed;
+        }
+    }
+    return take;
+}
+
+/// Stable FNV-1a hash of an Engram prefill window (position, length, preceding n-1 context tokens, and window tokens).
+inline uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
+                                   const std::vector<int32_t>& hist) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix((uint64_t) pos0);
+    mix((uint64_t) T);
+    const int np = n_gram - 1;
+    for (int j = 0; j < np; ++j) {
+        const int64_t q = pos0 - np + j;
+        const int32_t p = (q >= 0 && q < (int64_t) hist.size()) ? hist[(size_t) q] : 0;
+        mix((uint32_t) p);
+    }
+    for (int t = 0; t < T; ++t) mix((uint32_t) tokens[t]);
+    return h;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp

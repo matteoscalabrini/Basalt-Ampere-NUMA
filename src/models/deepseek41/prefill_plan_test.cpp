@@ -85,8 +85,61 @@ static void early_experts() {
     }
 }
 
+static void cpu_small() {
+    using Ids = std::vector<int>;
+    static const uint8_t blob[100] = {};
+    const auto ram = [](int e) { return blob + e; };
+    const auto rows = [](std::initializer_list<int> n) {
+        std::vector<std::vector<int32_t>> by;
+        for (int c : n) by.emplace_back((size_t) c);
+        return by;
+    };
+    const Ids used = {0, 1, 2, 3, 4, 5};
+    const auto by = rows({1, 1, 3, 9, 9, 9});
+    const auto take = [&](int pinned, int cap, int most, const EarlyExperts* early = nullptr) {
+        return cpu_small_experts(used, by, pinned, cap, most, early, ram);
+    };
+    CHECK(take(6, 100, 8) == Ids({0, 1}));
+    CHECK(take(7, 100, 8) == Ids({0, 1}));
+    CHECK(take(8, 100, 8) == Ids({0, 1, 2}));
+    CHECK(take(100, 4, 8) == Ids({0, 1}));
+    CHECK(take(100, 5, 8) == Ids({0, 1, 2}));
+    CHECK(take(100, 100, 9).size() == 6);
+    CHECK(take(100, 100, 0).empty());
+    // Early-staged expert is skipped (matching both expert ID and source pointer); mismatched pointer is not skipped.
+    EarlyExperts early;
+    early.slots[5].expert = 0;
+    early.slots[5].src = blob;
+    CHECK(take(6, 100, 8, &early) == Ids({1, 2}));
+    early.slots[5].src = blob + 1;
+    CHECK(take(6, 100, 8, &early) == Ids({0, 1}));
+    // Both staging groups scanned; shared source pointer does not exclude other experts or consume budget.
+    EarlyExperts both;
+    both.slots[0] = {0, blob, nullptr};
+    both.slots[EarlyExperts::kSlots - 1] = {2, blob, nullptr};
+    const auto shared = [](int) { return blob; };
+    CHECK(cpu_small_experts({0, 1, 2, 3}, rows({1, 1, 1, 1}), 4, 2, 1, &both, shared) == Ids({1, 3}));
+    CHECK(cpu_small_experts({0, 1, 2}, rows({3, 2, 1}), 100, 100, 8, nullptr,
+                            [&](int e) { return e == 1 ? nullptr : ram(e); }) == Ids({2, 0}));
+
+    // NUMA co-exec policy: respects max_experts, row_cap, job_max_t job splitting, and skips early copies in both groups.
+    const auto nby = rows({4, 5, 9, 10, 12});   // with job_max_t=8 -> 1, 1, 2, 2, 2 jobs
+    CHECK(cpu_numa_experts({0, 1, 2, 3, 4}, nby, 4, 100, 16, 4, 8, nullptr, ram) == Ids({0, 1, 2}));
+    CHECK(cpu_numa_experts({0, 1, 2, 3, 4}, nby, 2, 100, 16, 10, 8, nullptr, ram) == Ids({0, 1}));
+    EarlyExperts nearly;
+    nearly.slots[0] = {0, blob + 0, nullptr};
+    nearly.slots[EarlyExperts::kSlots - 1] = {2, blob + 2, nullptr};
+    CHECK(cpu_numa_experts({0, 1, 2, 3, 4}, nby, 4, 100, 16, 4, 8, &nearly, ram) == Ids({1, 3}));
+    // Reproducible mode passes early=nullptr and retains the fixed selection.
+    CHECK(cpu_numa_experts({0, 1, 2, 3, 4}, nby, 4, 100, 16, 4, 8, nullptr, ram) == Ids({0, 1, 2}));
+    // Non-NUMA experts (ram returns nullptr) are excluded.
+    CHECK(cpu_numa_experts({0, 1, 2}, rows({2, 2, 2}), 4, 100, 16, 10, 8, nullptr,
+                           [&](int e) { return e == 1 ? nullptr : ram(e); }) == Ids({0, 2}));
+}
+
 int main() {
     early_experts();
+    cpu_small();
     constexpr uint64_t GiB = 1ull << 30;
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {
@@ -127,6 +180,10 @@ int main() {
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
+    // Short read 1025..2048 planned for its own length: one 2048 chunk when room holds it, degrades cleanly to kShortChunk.
+    CHECK(plan_chunk(d, chunk_bytes(d, 2048, 1500) + kShortMargin, kShortMargin, std::max(kShortChunk, 1500)).chunk == 2048);
+    CHECK(plan_chunk(d, chunk_bytes(d, 1024, 1500) + kShortMargin, kShortMargin, std::max(kShortChunk, 1500)).chunk == kShortChunk);
+    CHECK(plan_chunk(d, workspace_bytes(d, kShortChunk) + kShortMargin, kShortMargin, std::max(kShortChunk, 42)).chunk == kShortChunk);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
     {

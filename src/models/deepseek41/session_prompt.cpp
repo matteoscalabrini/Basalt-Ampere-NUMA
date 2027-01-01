@@ -300,10 +300,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_cap) {
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
     const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
-    // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
-    // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
-    // reads it without lending the VRAM expert tier
-    int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
+    // A short read keeps its reusable short-chunk workspace, and a read longer than kShortChunk (1025..2048) is
+    // planned as one chunk when the room beside the tier holds it so a short tail does not open a second chunk.
+    // plan_chunk() still narrows to kShortChunk/eff_min if tight, and reads < kShortChunk keep asking for kShortChunk.
+    int plan_t = beside ? std::max(prefillp::kShortChunk, tokens) : tokens;   // the token count the standing plan was made for
     const int eff_min = std::max(prefillp::kMinChunk, min_cap);
     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::kMaxChunk, eff_min);
     if (beside && !fit.chunk && tokens < plan_t) {
