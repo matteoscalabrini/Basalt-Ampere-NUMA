@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 204" width="1200" height="204" role="img" aria-label="Basalt-Ampere-NUMA masthead">
+  <rect x="0.5" y="0.5" width="1199" height="203" fill="#000000" stroke="#333333" stroke-width="1"/>
+  <line x1="32" y1="20" x2="1168" y2="20" stroke="#5c5c5c" stroke-width="1"/>
+
+  <!-- Geometric monochrome Basalt hex mark -->
+  <g>
+    <polygon points="86.39,44.80 86.39,56.80 76.00,62.80 65.61,56.80 65.61,44.80 76.00,38.80" fill="none" stroke="#5c5c5c" stroke-width="1"/>
+    <polygon points="106.48,56.40 106.48,68.40 96.09,74.40 85.70,68.40 85.70,56.40 96.09,50.40" fill="none" stroke="#5c5c5c" stroke-width="1"/>
+    <polygon points="106.48,79.60 106.48,91.60 96.09,97.60 85.70,91.60 85.70,79.60 96.09,73.60" fill="none" stroke="#5c5c5c" stroke-width="1"/>
+    <polygon points="86.39,91.20 86.39,103.20 76.00,109.20 65.61,103.20 65.61,91.20 76.00,85.20" fill="none" stroke="#5c5c5c" stroke-width="1"/>
+    <polygon points="66.30,79.60 66.30,91.60 55.91,97.60 45.52,91.60 45.52,79.60 55.91,73.60" fill="none" stroke="#5c5c5c" stroke-width="1"/>
+    <polygon points="66.30,56.40 66.30,68.40 55.91,74.40 45.52,68.40 45.52,56.40 55.91,50.40" fill="none" stroke="#5c5c5c" stroke-width="1"/>
+    <polygon points="86.39,68.00 86.39,80.00 76.00,86.00 65.61,80.00 65.61,68.00 76.00,62.00" fill="#ffffff" stroke="#ffffff" stroke-width="1"/>
+  </g>
+
+  <!-- Title & technical subtitle -->
+  <text x="148" y="64" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="38" font-weight="600" fill="#ffffff" letter-spacing="-1.2">Basalt-Ampere-NUMA</text>
+  <text x="1168" y="46" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8d8d8d">C++20 / CUDA · sm_86 · MODE-10 AVX2</text>
+  <text x="148" y="92" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400" fill="#b3b3b3">Multi-GPU peer and multi-socket NPS4 NUMA inference engine for 422B–552B MoE models up to 1M context</text>
+  <text x="148" y="116" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#8d8d8d">jesdga95/basalt  &#8594;  KurrynDev13/Basalt-Ada  &#8594;  dunkman/Basalt-Ampere  &#8594;  matteoscalabrini/Basalt-Ampere-NUMA</text>
+
+  <!-- Hairline divider & 4-column specification register -->
+  <line x1="32" y1="136" x2="1168" y2="136" stroke="#292929" stroke-width="1"/>
+  <text x="32.0" y="159" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d" letter-spacing="0.6">TARGET</text>
+  <text x="32.0" y="179" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#ebebeb">sm_86 · 5× RTX 3090 (120 GiB)</text>
+  <line x1="316.0" y1="142" x2="316.0" y2="188" stroke="#292929" stroke-width="1"/>
+  <text x="330.0" y="159" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d" letter-spacing="0.6">HOST MEMORY</text>
+  <text x="330.0" y="179" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#ebebeb">8-Node NPS4 · 1 TiB DDR4-2400</text>
+  <line x1="600.0" y1="142" x2="600.0" y2="188" stroke="#292929" stroke-width="1"/>
+  <text x="614.0" y="159" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d" letter-spacing="0.6">MODELS</text>
+  <text x="614.0" y="179" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#ebebeb">DS-V4.1 552B · Mistral-5 422B</text>
+  <line x1="884.0" y1="142" x2="884.0" y2="188" stroke="#292929" stroke-width="1"/>
+  <text x="898.0" y="159" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d" letter-spacing="0.6">VERIFICATION</text>
+  <text x="898.0" y="179" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#ebebeb">23/23 GPU · 10/10 CPU · 5/5 Needles</text>
+  <line x1="32" y1="194" x2="1168" y2="194" stroke="#292929" stroke-width="1"/>
+</svg>

@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Controlled same-clock decode throughput A/B benchmark">
+  <defs>
+    <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#7a7a7a" stroke-width="1.3"/>
+    </pattern>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="539" fill="#ffffff" stroke="#cccccc" stroke-width="1"/>
+
+  <!-- Editorial header & inline legend -->
+  <text x="32" y="34" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#595959">02</text>
+  <text x="60" y="34" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#000000" letter-spacing="-0.3">Controlled same-clock decode throughput</text>
+
+  <rect x="900" y="23" width="12" height="12" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+  <text x="918" y="33" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#595959">Base e1fd1ed8d</text>
+  <rect x="1046" y="23" width="12" height="12" fill="#000000" stroke="#000000" stroke-width="1"/>
+  <text x="1168" y="33" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#000000">Wave 3 9f7663f0b</text>
+
+  <text x="60" y="54" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#595959">5× RTX 3090 (400W@1850 / 4×300W@1750 +150 MHz VF) · 2× EPYC 7532 NPS4 16-ch DDR4-2400 · Fresh :10002 A/B</text>
+  <line x1="32" y1="66" x2="1168" y2="66" stroke="#737373" stroke-width="1"/>
+
+  <!-- Two columns separated by single 1px vertical hairline -->
+  <g transform="translate(32, 82)">
+    <text x="0" y="18" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#000000" letter-spacing="-0.3">DeepSeek-V4.1-Flash 552B (MXFP4 · 1M FP16 KV)</text>
+    <text x="0" y="36" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#595959">DSpark spec=32 · 4-way TP-Attn · 4-peer split · 8-node NUMA</text>
+    <line x1="0" y1="48" x2="544" y2="48" stroke="#dcdcdc" stroke-width="1"/>
+    <line x1="118.0" y1="58" x2="118.0" y2="378" stroke="#737373" stroke-width="1"/>
+    <text x="118.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">0</text>
+    <line x1="198.0" y1="58" x2="198.0" y2="378" stroke="#dcdcdc" stroke-width="1" stroke-dasharray="2,3"/>
+    <text x="198.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">75</text>
+    <line x1="278.0" y1="58" x2="278.0" y2="378" stroke="#dcdcdc" stroke-width="1" stroke-dasharray="2,3"/>
+    <text x="278.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">150</text>
+    <line x1="358.0" y1="58" x2="358.0" y2="378" stroke="#dcdcdc" stroke-width="1" stroke-dasharray="2,3"/>
+    <text x="358.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">225</text>
+    <line x1="438.0" y1="58" x2="438.0" y2="378" stroke="#dcdcdc" stroke-width="1" stroke-dasharray="2,3"/>
+    <text x="438.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">300</text>
+    <text x="278.0" y="409" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#595959">Output tokens / second (higher is better)</text>
+    <text x="104" y="79.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">math_smoke</text>
+    <text x="104" y="93.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0 · 19×12</text>
+    <rect x="118.0" y="68.4" width="46.3" height="11.8" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="83.2" width="56.1" height="11.8" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="170.3" y="78.0" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">43.4</text>
+    <text x="180.1" y="93.1" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">52.6</text>
+    <text x="544" y="85.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+21.2%</text>
+    <line x1="0" y1="101.5" x2="544" y2="101.5" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="119.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">prose_g</text>
+    <text x="104" y="133.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0 · 512t</text>
+    <rect x="118.0" y="107.9" width="91.9" height="11.8" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="122.8" width="100.7" height="11.8" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="215.9" y="117.5" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">86.2</text>
+    <text x="224.7" y="132.6" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">94.4</text>
+    <text x="544" y="124.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+9.5%</text>
+    <line x1="0" y1="141.0" x2="544" y2="141.0" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="158.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">prose_t06</text>
+    <text x="104" y="172.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0.6 · 512t</text>
+    <rect x="118.0" y="147.4" width="94.0" height="11.8" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="162.2" width="92.3" height="11.8" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="218.0" y="157.1" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">88.1</text>
+    <text x="216.3" y="172.1" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">86.5</text>
+    <text x="544" y="164.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="400" fill="#595959">-1.8%</text>
+    <line x1="0" y1="180.5" x2="544" y2="180.5" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="198.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">code_g</text>
+    <text x="104" y="212.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0 · 512t</text>
+    <rect x="118.0" y="186.9" width="108.5" height="11.8" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="201.8" width="115.5" height="11.8" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="232.5" y="196.6" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">101.7</text>
+    <text x="239.5" y="211.6" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">108.3</text>
+    <text x="544" y="203.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+6.5%</text>
+    <line x1="0" y1="220.0" x2="544" y2="220.0" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="237.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">solo_edit_1</text>
+    <text x="104" y="251.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0 · 768t</text>
+    <rect x="118.0" y="226.4" width="184.6" height="11.8" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="241.2" width="206.5" height="11.8" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="308.6" y="236.1" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">173.1</text>
+    <text x="330.5" y="251.1" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">193.6</text>
+    <text x="544" y="243.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+11.8%</text>
+    <line x1="0" y1="259.5" x2="544" y2="259.5" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="277.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">solo_edit_2</text>
+    <text x="104" y="291.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0 · 768t</text>
+    <rect x="118.0" y="265.9" width="241.1" height="11.8" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="280.8" width="256.4" height="11.8" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="365.1" y="275.6" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">226.0</text>
+    <text x="380.4" y="290.6" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">240.4</text>
+    <text x="544" y="282.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+6.4%</text>
+    <line x1="0" y1="299.0" x2="544" y2="299.0" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="316.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">bs4_mixed</text>
+    <text x="104" y="330.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">4×512 agg</text>
+    <rect x="118.0" y="305.4" width="141.6" height="11.8" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="320.2" width="144.3" height="11.8" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="265.6" y="315.1" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">132.8</text>
+    <text x="268.3" y="330.1" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">135.2</text>
+    <text x="544" y="322.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+1.9%</text>
+    <line x1="0" y1="338.5" x2="544" y2="338.5" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="356.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">bs4_edit</text>
+    <text x="104" y="370.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">4×768 agg</text>
+    <rect x="118.0" y="344.9" width="150.2" height="11.8" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="359.8" width="152.4" height="11.8" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="274.2" y="354.6" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">140.8</text>
+    <text x="276.4" y="369.6" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">142.9</text>
+    <text x="544" y="361.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+1.5%</text>
+  </g>
+  <line x1="600" y1="82" x2="600" y2="494" stroke="#dcdcdc" stroke-width="1"/>
+  <g transform="translate(624, 82)">
+    <text x="0" y="18" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#000000" letter-spacing="-0.3">Mistral-5-Flash 422B (MXFP4 · 131K FP8 KV)</text>
+    <text x="0" y="36" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#595959">Batched MTP spec=16 · 4-peer direct · packed MXFP8 · dense NUMA</text>
+    <line x1="0" y1="48" x2="544" y2="48" stroke="#dcdcdc" stroke-width="1"/>
+    <line x1="118.0" y1="58" x2="118.0" y2="378" stroke="#737373" stroke-width="1"/>
+    <text x="118.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">0</text>
+    <line x1="198.0" y1="58" x2="198.0" y2="378" stroke="#dcdcdc" stroke-width="1" stroke-dasharray="2,3"/>
+    <text x="198.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">50</text>
+    <line x1="278.0" y1="58" x2="278.0" y2="378" stroke="#dcdcdc" stroke-width="1" stroke-dasharray="2,3"/>
+    <text x="278.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">100</text>
+    <line x1="358.0" y1="58" x2="358.0" y2="378" stroke="#dcdcdc" stroke-width="1" stroke-dasharray="2,3"/>
+    <text x="358.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">150</text>
+    <line x1="438.0" y1="58" x2="438.0" y2="378" stroke="#dcdcdc" stroke-width="1" stroke-dasharray="2,3"/>
+    <text x="438.0" y="394" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">200</text>
+    <text x="278.0" y="409" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#595959">Output tokens / second (higher is better)</text>
+    <text x="104" y="91.6" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">math_smoke</text>
+    <text x="104" y="105.6" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0 · 19×12</text>
+    <rect x="118.0" y="79.1" width="65.8" height="13.0" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="95.1" width="66.6" height="13.0" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="189.8" y="89.9" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">41.1</text>
+    <text x="190.6" y="106.1" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">41.6</text>
+    <text x="544" y="97.1" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+1.2%</text>
+    <line x1="0" y1="125.2" x2="544" y2="125.2" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="154.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">prose_g</text>
+    <text x="104" y="168.8" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0 · 512t</text>
+    <rect x="118.0" y="142.3" width="68.3" height="13.0" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="158.3" width="67.7" height="13.0" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="192.3" y="153.1" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">42.7</text>
+    <text x="191.7" y="169.3" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">42.3</text>
+    <text x="544" y="160.3" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="400" fill="#595959">-0.9%</text>
+    <line x1="0" y1="188.4" x2="544" y2="188.4" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="218.0" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">solo_edit_1</text>
+    <text x="104" y="232.0" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0 · 768t</text>
+    <rect x="118.0" y="205.5" width="215.8" height="13.0" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="221.5" width="201.6" height="13.0" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="339.8" y="216.3" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">134.9</text>
+    <text x="325.6" y="232.5" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">126.0</text>
+    <text x="544" y="223.5" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="400" fill="#595959">-6.6%</text>
+    <line x1="0" y1="251.6" x2="544" y2="251.6" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="281.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">solo_edit_2</text>
+    <text x="104" y="295.2" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">T=0 · 768t</text>
+    <rect x="118.0" y="268.7" width="265.1" height="13.0" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="284.7" width="268.8" height="13.0" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="389.1" y="279.5" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">165.7</text>
+    <text x="392.8" y="295.7" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">168.0</text>
+    <text x="544" y="286.7" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+1.4%</text>
+    <line x1="0" y1="314.8" x2="544" y2="314.8" stroke="#dcdcdc" stroke-width="1"/>
+    <text x="104" y="344.4" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#111111">bs4_mixed</text>
+    <text x="104" y="358.4" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#595959">4×512 agg</text>
+    <rect x="118.0" y="331.9" width="147.4" height="13.0" fill="url(#hatch)" stroke="#4d4d4d" stroke-width="1"/>
+    <rect x="118.0" y="347.9" width="153.8" height="13.0" fill="#000000" stroke="#000000" stroke-width="1"/>
+    <text x="271.4" y="342.7" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">92.1</text>
+    <text x="277.8" y="358.9" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#000000">96.1</text>
+    <text x="544" y="349.9" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" font-weight="600" fill="#000000">+4.4%</text>
+  </g>
+
+  <!-- Editorial footer -->
+  <line x1="32" y1="508" x2="1168" y2="508" stroke="#dcdcdc" stroke-width="1"/>
+  <text x="32" y="526" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">0 OOMs · exact greedy math_smoke &amp; solo_edit_2 SHA matches · 5/5 long-context needles PASS · right column shows relative delta</text>
+  <text x="1168" y="526" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#595959">Basalt-Ampere-NUMA</text>
+</svg>

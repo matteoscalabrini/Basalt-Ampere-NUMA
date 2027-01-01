@@ -1,0 +1,401 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 654" width="1200" height="654" role="img" aria-label="Basalt-Ampere-NUMA machine topology and three-tier dataflow">
+  <rect x="0.5" y="0.5" width="1199" height="653" fill="#000000" stroke="#333333" stroke-width="1"/>
+
+  <!-- Editorial figure header -->
+  <text x="32" y="34" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8d8d8d">01</text>
+  <text x="60" y="34" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#ffffff" letter-spacing="-0.3">Distribution of work and memory topology</text>
+  <text x="1168" y="34" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8d8d8d">Basalt-Ampere-NUMA · 5× 24 GiB sm_86 · 16× 64 GiB DDR4-2400</text>
+  <line x1="32" y1="48" x2="1168" y2="48" stroke="#5c5c5c" stroke-width="1"/>
+
+  <!-- Layer 1 caption -->
+  <text x="32" y="74" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#8d8d8d">FIVE CARDS · LEAD + FOUR PEERS (120 GiB VRAM)</text>
+  <text x="1168" y="74" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#8d8d8d">Solid squares = Lead GPU 0 · Outlined = Peer tiers</text>
+
+  <g transform="translate(32.0, 92)">
+    <rect x="0" y="0" width="214" height="148" fill="#0a0a0a" stroke="#ffffff" stroke-width="1.5"/>
+    <text x="12" y="21" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#ffffff">Lead · GPU 0</text>
+    <text x="202" y="21" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">24 GiB</text>
+    <line x1="0" y1="30" x2="214" y2="30" stroke="#292929" stroke-width="1"/>
+    <rect x="12" y="42" width="8" height="7" fill="#ffffff"/>
+    <rect x="26" y="42" width="8" height="7" fill="#ffffff"/>
+    <rect x="40" y="42" width="8" height="7" fill="#ffffff"/>
+    <rect x="54" y="42" width="8" height="7" fill="#ffffff"/>
+    <rect x="68" y="42" width="8" height="7" fill="#ffffff"/>
+    <rect x="82" y="42" width="8" height="7" fill="#ffffff"/>
+    <rect x="96" y="42" width="8" height="7" fill="#ffffff"/>
+    <rect x="110" y="42" width="8" height="7" fill="#ffffff"/>
+    <rect x="12" y="54" width="8" height="7" fill="#ffffff"/>
+    <rect x="26" y="54" width="8" height="7" fill="#ffffff"/>
+    <rect x="40" y="54" width="8" height="7" fill="#ffffff"/>
+    <rect x="54" y="54" width="8" height="7" fill="#ffffff"/>
+    <rect x="68" y="54" width="8" height="7" fill="#ffffff"/>
+    <rect x="82" y="54" width="8" height="7" fill="#ffffff"/>
+    <rect x="96" y="54" width="8" height="7" fill="#ffffff"/>
+    <rect x="110" y="54" width="8" height="7" fill="#ffffff"/>
+    <rect x="12" y="66" width="8" height="7" fill="#ffffff"/>
+    <rect x="26" y="66" width="8" height="7" fill="#ffffff"/>
+    <rect x="40" y="66" width="8" height="7" fill="#ffffff"/>
+    <rect x="54" y="66" width="8" height="7" fill="#ffffff"/>
+    <rect x="68" y="66" width="8" height="7" fill="#ffffff"/>
+    <rect x="82" y="66" width="8" height="7" fill="#ffffff"/>
+    <rect x="96" y="66" width="8" height="7" fill="#ffffff"/>
+    <rect x="110" y="66" width="8" height="7" fill="#ffffff"/>
+    <text x="132" y="54" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">sm_86</text>
+    <text x="132" y="70" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">400 W</text>
+    <text x="132" y="86" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">NUMA 3</text>
+    <line x1="0" y1="98" x2="214" y2="98" stroke="#292929" stroke-width="1"/>
+    <text x="12" y="117" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#ebebeb">TP-Attn R0 · KV 1M / 131K</text>
+    <text x="12" y="135" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#8d8d8d">DSpark / Batched MTP · Engram</text>
+  </g>
+  <g transform="translate(262.5, 92)">
+    <rect x="0" y="0" width="214" height="148" fill="#0a0a0a" stroke="#5c5c5c" stroke-width="1"/>
+    <text x="12" y="21" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#ffffff">Peer 1 · GPU 3</text>
+    <text x="202" y="21" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">24 GiB</text>
+    <line x1="0" y1="30" x2="214" y2="30" stroke="#292929" stroke-width="1"/>
+    <rect x="12" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="12" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="12" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <text x="132" y="54" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">sm_86</text>
+    <text x="132" y="70" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">300 W</text>
+    <text x="132" y="86" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">NUMA 1</text>
+    <line x1="0" y1="98" x2="214" y2="98" stroke="#292929" stroke-width="1"/>
+    <text x="12" y="117" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#ebebeb">TP-Attn R1 · PeerSplit</text>
+    <text x="12" y="135" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#8d8d8d">PeerDirect · 16-warp MXFP8</text>
+  </g>
+  <g transform="translate(493.0, 92)">
+    <rect x="0" y="0" width="214" height="148" fill="#0a0a0a" stroke="#5c5c5c" stroke-width="1"/>
+    <text x="12" y="21" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#ffffff">Peer 2 · GPU 2</text>
+    <text x="202" y="21" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">24 GiB</text>
+    <line x1="0" y1="30" x2="214" y2="30" stroke="#292929" stroke-width="1"/>
+    <rect x="12" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="12" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="12" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <text x="132" y="54" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">sm_86</text>
+    <text x="132" y="70" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">300 W</text>
+    <text x="132" y="86" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">NUMA 2</text>
+    <line x1="0" y1="98" x2="214" y2="98" stroke="#292929" stroke-width="1"/>
+    <text x="12" y="117" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#ebebeb">TP-Attn R2 · PeerSplit</text>
+    <text x="12" y="135" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#8d8d8d">PeerDirect · PHB w/ GPU 1</text>
+  </g>
+  <g transform="translate(723.5, 92)">
+    <rect x="0" y="0" width="214" height="148" fill="#0a0a0a" stroke="#5c5c5c" stroke-width="1"/>
+    <text x="12" y="21" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#ffffff">Peer 3 · GPU 4</text>
+    <text x="202" y="21" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">24 GiB</text>
+    <line x1="0" y1="30" x2="214" y2="30" stroke="#292929" stroke-width="1"/>
+    <rect x="12" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="12" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="12" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <text x="132" y="54" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">sm_86</text>
+    <text x="132" y="70" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">300 W</text>
+    <text x="132" y="86" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">NUMA 5</text>
+    <line x1="0" y1="98" x2="214" y2="98" stroke="#292929" stroke-width="1"/>
+    <text x="12" y="117" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#ebebeb">TP-Attn R3 · PeerSplit</text>
+    <text x="12" y="135" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#8d8d8d">PeerDirect · Shadow-RAM H2D</text>
+  </g>
+  <g transform="translate(954.0, 92)">
+    <rect x="0" y="0" width="214" height="148" fill="#0a0a0a" stroke="#5c5c5c" stroke-width="1"/>
+    <text x="12" y="21" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#ffffff">Peer 4 · GPU 1</text>
+    <text x="202" y="21" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">24 GiB</text>
+    <line x1="0" y1="30" x2="214" y2="30" stroke="#292929" stroke-width="1"/>
+    <rect x="12" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="42" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="12" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="54" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="12" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="26" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="40" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="54" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="68" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="82" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="96" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <rect x="110" y="66" width="8" height="7" fill="none" stroke="#b3b3b3" stroke-width="1"/>
+    <text x="132" y="54" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">sm_86</text>
+    <text x="132" y="70" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">300 W</text>
+    <text x="132" y="86" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">NUMA 2</text>
+    <line x1="0" y1="98" x2="214" y2="98" stroke="#292929" stroke-width="1"/>
+    <text x="12" y="117" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#ebebeb">Dedicated Expert Tier</text>
+    <text x="12" y="135" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#8d8d8d">320 MiB Safe Reserve · PHB</text>
+  </g>
+
+  <!-- Orthogonal PCIe / host interconnect -->
+  <line x1="139.0" y1="240" x2="139.0" y2="274" stroke="#5c5c5c" stroke-width="1"/>
+  <line x1="369.5" y1="240" x2="369.5" y2="274" stroke="#5c5c5c" stroke-width="1"/>
+  <line x1="600.0" y1="240" x2="600.0" y2="274" stroke="#5c5c5c" stroke-width="1"/>
+  <line x1="830.5" y1="240" x2="830.5" y2="274" stroke="#5c5c5c" stroke-width="1"/>
+  <line x1="1061.0" y1="240" x2="1061.0" y2="274" stroke="#5c5c5c" stroke-width="1"/>
+  <line x1="139.0" y1="274" x2="1061.0" y2="274" stroke="#b3b3b3" stroke-width="1.2"/>
+  <line x1="310" y1="274" x2="310" y2="332" stroke="#b3b3b3" stroke-width="1.2"/>
+  <line x1="890" y1="274" x2="890" y2="332" stroke="#b3b3b3" stroke-width="1.2"/>
+  <rect x="64" y="292" width="492" height="24" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+  <text x="310" y="308" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#ebebeb">Fused Q8_1 quant + P2P broadcast  ·  4-way TP-Attn AllReduce</text>
+  <rect x="644" y="292" width="492" height="24" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+  <text x="890" y="308" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#ebebeb">--bus-mode cpu-only: 0% sync PCIe decode stalls  ·  Async H2D</text>
+
+  <!-- Two processors & eight memory domains -->
+  <g transform="translate(32, 332)">
+    <rect x="0" y="0" width="556" height="190" fill="#0a0a0a" stroke="#5c5c5c" stroke-width="1"/>
+    <text x="14" y="22" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#ffffff">SOCKET 0 · AMD EPYC 7532</text>
+    <text x="542" y="22" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#8d8d8d">32 cores · Nodes 0–3 · Socket W_down copy</text>
+    <line x1="0" y1="32" x2="556" y2="32" stroke="#292929" stroke-width="1"/>
+    <g transform="translate(12, 44)">
+      <rect x="0" y="0" width="124" height="86" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+      <text x="8" y="16" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#ebebeb">Node 0</text>
+      <text x="116" y="16" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8d8d8d">Host+7T</text>
+      <line x1="16" y1="27.0" x2="108" y2="27.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="32.8" x2="108" y2="32.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="38.6" x2="108" y2="38.6" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="44.4" x2="108" y2="44.4" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="50.2" x2="108" y2="50.2" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="56.0" x2="108" y2="56.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="61.8" x2="108" y2="61.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="67.6" x2="108" y2="67.6" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="62" y="80" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#8d8d8d">1/8 MXFP4 shard</text>
+      <line x1="30" y1="86" x2="30" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <line x1="94" y1="86" x2="94" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <rect x="4" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="31" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+      <rect x="66" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="93" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+    </g>
+    <g transform="translate(148, 44)">
+      <rect x="0" y="0" width="124" height="86" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+      <text x="8" y="16" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#ebebeb">Node 1</text>
+      <text x="116" y="16" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8d8d8d">8T Pin</text>
+      <line x1="16" y1="27.0" x2="108" y2="27.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="32.8" x2="108" y2="32.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="38.6" x2="108" y2="38.6" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="44.4" x2="108" y2="44.4" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="50.2" x2="108" y2="50.2" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="56.0" x2="108" y2="56.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="61.8" x2="108" y2="61.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="67.6" x2="108" y2="67.6" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="62" y="80" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#8d8d8d">1/8 MXFP4 shard</text>
+      <line x1="30" y1="86" x2="30" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <line x1="94" y1="86" x2="94" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <rect x="4" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="31" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+      <rect x="66" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="93" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+    </g>
+    <g transform="translate(284, 44)">
+      <rect x="0" y="0" width="124" height="86" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+      <text x="8" y="16" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#ebebeb">Node 2</text>
+      <text x="116" y="16" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8d8d8d">8T Pin</text>
+      <line x1="16" y1="27.0" x2="108" y2="27.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="32.8" x2="108" y2="32.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="38.6" x2="108" y2="38.6" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="44.4" x2="108" y2="44.4" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="50.2" x2="108" y2="50.2" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="56.0" x2="108" y2="56.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="61.8" x2="108" y2="61.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="67.6" x2="108" y2="67.6" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="62" y="80" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#8d8d8d">1/8 MXFP4 shard</text>
+      <line x1="30" y1="86" x2="30" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <line x1="94" y1="86" x2="94" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <rect x="4" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="31" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+      <rect x="66" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="93" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+    </g>
+    <g transform="translate(420, 44)">
+      <rect x="0" y="0" width="124" height="86" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+      <text x="8" y="16" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#ebebeb">Node 3</text>
+      <text x="116" y="16" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8d8d8d">8T Pin</text>
+      <line x1="16" y1="27.0" x2="108" y2="27.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="32.8" x2="108" y2="32.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="38.6" x2="108" y2="38.6" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="44.4" x2="108" y2="44.4" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="50.2" x2="108" y2="50.2" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="56.0" x2="108" y2="56.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="61.8" x2="108" y2="61.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="67.6" x2="108" y2="67.6" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="62" y="80" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#8d8d8d">1/8 MXFP4 shard</text>
+      <line x1="30" y1="86" x2="30" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <line x1="94" y1="86" x2="94" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <rect x="4" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="31" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+      <rect x="66" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="93" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+    </g>
+  </g>
+  <g transform="translate(612, 332)">
+    <rect x="0" y="0" width="556" height="190" fill="#0a0a0a" stroke="#5c5c5c" stroke-width="1"/>
+    <text x="14" y="22" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#ffffff">SOCKET 1 · AMD EPYC 7532</text>
+    <text x="542" y="22" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#8d8d8d">32 cores · Nodes 4–7 · Socket W_down copy</text>
+    <line x1="0" y1="32" x2="556" y2="32" stroke="#292929" stroke-width="1"/>
+    <g transform="translate(12, 44)">
+      <rect x="0" y="0" width="124" height="86" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+      <text x="8" y="16" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#ebebeb">Node 4</text>
+      <text x="116" y="16" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8d8d8d">8T Pin</text>
+      <line x1="16" y1="27.0" x2="108" y2="27.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="32.8" x2="108" y2="32.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="38.6" x2="108" y2="38.6" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="44.4" x2="108" y2="44.4" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="50.2" x2="108" y2="50.2" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="56.0" x2="108" y2="56.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="61.8" x2="108" y2="61.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="67.6" x2="108" y2="67.6" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="62" y="80" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#8d8d8d">1/8 MXFP4 shard</text>
+      <line x1="30" y1="86" x2="30" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <line x1="94" y1="86" x2="94" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <rect x="4" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="31" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+      <rect x="66" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="93" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+    </g>
+    <g transform="translate(148, 44)">
+      <rect x="0" y="0" width="124" height="86" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+      <text x="8" y="16" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#ebebeb">Node 5</text>
+      <text x="116" y="16" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8d8d8d">8T Pin</text>
+      <line x1="16" y1="27.0" x2="108" y2="27.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="32.8" x2="108" y2="32.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="38.6" x2="108" y2="38.6" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="44.4" x2="108" y2="44.4" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="50.2" x2="108" y2="50.2" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="56.0" x2="108" y2="56.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="61.8" x2="108" y2="61.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="67.6" x2="108" y2="67.6" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="62" y="80" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#8d8d8d">1/8 MXFP4 shard</text>
+      <line x1="30" y1="86" x2="30" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <line x1="94" y1="86" x2="94" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <rect x="4" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="31" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+      <rect x="66" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="93" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+    </g>
+    <g transform="translate(284, 44)">
+      <rect x="0" y="0" width="124" height="86" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+      <text x="8" y="16" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#ebebeb">Node 6</text>
+      <text x="116" y="16" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8d8d8d">8T Pin</text>
+      <line x1="16" y1="27.0" x2="108" y2="27.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="32.8" x2="108" y2="32.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="38.6" x2="108" y2="38.6" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="44.4" x2="108" y2="44.4" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="50.2" x2="108" y2="50.2" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="56.0" x2="108" y2="56.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="61.8" x2="108" y2="61.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="67.6" x2="108" y2="67.6" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="62" y="80" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#8d8d8d">1/8 MXFP4 shard</text>
+      <line x1="30" y1="86" x2="30" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <line x1="94" y1="86" x2="94" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <rect x="4" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="31" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+      <rect x="66" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="93" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+    </g>
+    <g transform="translate(420, 44)">
+      <rect x="0" y="0" width="124" height="86" fill="#000000" stroke="#5c5c5c" stroke-width="1"/>
+      <text x="8" y="16" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#ebebeb">Node 7</text>
+      <text x="116" y="16" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#8d8d8d">8T Pin</text>
+      <line x1="16" y1="27.0" x2="108" y2="27.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="32.8" x2="108" y2="32.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="38.6" x2="108" y2="38.6" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="44.4" x2="108" y2="44.4" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="50.2" x2="108" y2="50.2" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="56.0" x2="108" y2="56.0" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="61.8" x2="108" y2="61.8" stroke="#b3b3b3" stroke-width="1"/>
+      <line x1="16" y1="67.6" x2="108" y2="67.6" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="62" y="80" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#8d8d8d">1/8 MXFP4 shard</text>
+      <line x1="30" y1="86" x2="30" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <line x1="94" y1="86" x2="94" y2="104" stroke="#5c5c5c" stroke-width="1"/>
+      <rect x="4" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="31" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+      <rect x="66" y="104" width="54" height="28" fill="#000000" stroke="#b3b3b3" stroke-width="1"/>
+      <text x="93" y="122" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#ebebeb">64 GiB</text>
+    </g>
+  </g>
+
+  <!-- Layer 2 caption + 3-column execution summary -->
+  <line x1="32" y1="538" x2="1168" y2="538" stroke="#292929" stroke-width="1"/>
+  <text x="32.0" y="560" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#ffffff">TIER 1 · PRIMARY GPU 0</text>
+  <text x="32.0" y="581" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.2" fill="#ebebeb">Control plane · 1M FP16 / 131K FP8 KV · auto topk12</text>
+  <text x="32.0" y="600" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.2" fill="#8d8d8d">142 TFLOP/s moe_mxfp8 · GPU Engram 0 ms · ext_ regrow</text>
+  <line x1="410.7" y1="544" x2="410.7" y2="612" stroke="#292929" stroke-width="1"/>
+  <text x="424.7" y="560" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#ffffff">TIER 2 · 4× PEER GPUS</text>
+  <text x="424.7" y="581" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.2" fill="#ebebeb">~78–81% decode expert share · 4-peer decode striping</text>
+  <text x="424.7" y="600" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.2" fill="#8d8d8d">5-GPU prefill fanout · shadow-RAM H2D · verified P2P</text>
+  <line x1="789.3" y1="544" x2="789.3" y2="612" stroke="#292929" stroke-width="1"/>
+  <text x="803.3" y="560" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" font-weight="600" fill="#ffffff">TIER 3 · 8-NODE NPS4 NUMA</text>
+  <text x="803.3" y="581" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.2" fill="#ebebeb">MPOL_BIND shadow · hierarchical mode-10 barrier</text>
+  <text x="803.3" y="600" font-family="'Space Grotesk', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.2" fill="#8d8d8d">Zero-spill AVX2 fast/wide-nt · prefill co-exec &lt;=4096</text>
+
+  <!-- Editorial footer -->
+  <line x1="32" y1="620" x2="1168" y2="620" stroke="#292929" stroke-width="1"/>
+  <text x="32" y="639" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">Logical arrangement. Each EPYC socket reads four local NUMA domains (two DDR4-2400 channels each); 0 leaked AVX-512 (zmm) ops.</text>
+  <text x="1168" y="639" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8d8d8d">16 × 64 GiB = 1 TiB ECC</text>
+</svg>
