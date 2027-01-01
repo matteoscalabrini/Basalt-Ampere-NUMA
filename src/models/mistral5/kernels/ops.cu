@@ -353,26 +353,6 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* 
     }
 }
 
-// A batch window's rows, each segment's on its own session's state and records (layer offsets `off`): a block resolves
-// its row's segment, then runs the row as its own window's.
-__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* __restrict__ proj, int64_t ld,
-                                                                   const float* __restrict__ w, int cols, int taps,
-                                                                   const float* __restrict__ ab_in, int64_t ld_ab,
-                                                                   const float* __restrict__ a_log,
-                                                                   const float* __restrict__ dt_bias, int heads, int n,
-                                                                   float decay_lb, const GdpSeg* __restrict__ segs, int nseg, GdpOff off) {
-    float wt[kMaxTaps];
-    conv_taps(w, cols, taps, blockIdx.x, wt);
-    bk::pdl_wait();
-    __shared__ float v[kGdpK];
-    const int rg = blockIdx.y;
-    int k = 0;
-    while (k + 1 < nseg && rg >= segs[k + 1].row0) ++k;
-    const GdpSeg sg = segs[k];
-    conv_prep_row(proj + (size_t) sg.row0 * ld, ld, wt, sg.conv_state + off.conv_state, cols, taps, sg.rec_conv + off.rec,
-                  sg.rec_in + off.rec, ab_in + (size_t) sg.row0 * ld_ab, sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, heads, n,
-                  decay_lb, rg - sg.row0, blockIdx.x, v);
-}
 
 // The inputs of one row for one (head, value row) warp, in registers.
 template <int N>
@@ -950,17 +930,7 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
     check("gdp_conv_prep");
 }
 
-void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
-                        int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
-                        void* stream) {
-    if (rows <= 0 || nseg <= 0) return;
-    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
-    const int cols = s.conv_cols();
-    bk::launch_pdl(gdp_conv_prep_segs_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
-                   (cudaStream_t) stream, proj, ld, w, cols, s.conv, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n,
-                   s.decay_lower_bound, segs, nseg, off);
-    check("gdp_conv_prep_segs");
-}
+#include "gdp_conv_segs.cuh"
 
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream) {
     if (nseg <= 0) return;
