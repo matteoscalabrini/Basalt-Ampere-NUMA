@@ -46,6 +46,8 @@ struct StreamRead {
 /// of the streams as written. Rows of up to 4,096 values, a multiple of 32.
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
+/// Copies row r of src [rows][width] into dsts[r][0..width) in one launch (dsts in device memory).
+void copy_rows_to_ptrs(const float* src, float* const* dsts, int rows, int width, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
@@ -211,7 +213,7 @@ void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const fl
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
 struct GdpSeg {
-    const float* conv_state = nullptr;   // the convolution histories
+    float* conv_state = nullptr;   // the convolution histories
     float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;   // the window's records
     const float* state = nullptr;        // the kept states
     float* state_win = nullptr;          // the window's final states
@@ -222,9 +224,11 @@ struct GdpOff {
 };
 /// gdp_conv_prep of a batch window's `rows` rows (proj and ab_in the window's rows), each segment's on its session's
 /// history into its records (the prepared decays and betas into rec_ab): each row the bits of its own window's.
+/// One-row segments also advance their conv_state in place (leaving rec_in untouched). Optional `seg_of[rows]` maps each
+/// row directly to its segment index; null falls back to binary search over `segs`.
 void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
                         int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
-                        void* stream);
+                        void* stream, const uint8_t* seg_of = nullptr);
 /// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`

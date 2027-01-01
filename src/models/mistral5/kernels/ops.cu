@@ -238,10 +238,10 @@ __device__ __forceinline__ void conv_taps(const float* __restrict__ w, int cols,
 }
 
 __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, int64_t ld, const float (&wt)[kMaxTaps],
-                                              const float* __restrict__ state, int cols, int taps, float* __restrict__ out,
+                                              const float* state, int cols, int taps, float* __restrict__ out,
                                               float* __restrict__ in_copy, const float* ab_in, float* ab, int64_t ld_ab,
                                               const float* __restrict__ a_log, const float* __restrict__ dt_bias, int heads,
-                                              int n, float decay_lb, int r, int vec, float* v) {
+                                              int n, float decay_lb, int r, int vec, float* v, float* keep = nullptr) {
     const int t = threadIdx.x;
     const int nvec = cols / kGdpK;
     if (vec == nvec) {   // the decay and the betas
@@ -276,6 +276,10 @@ __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, in
         y = y * v[0];
     }
     out[(size_t) r * cols + c] = y;
+    if (keep && taps > 1) {   // one-row segment (r == 0): advance conv history in place as gdp_conv_commit does
+        for (int i = 0; i + 2 < taps; ++i) keep[(size_t) i * cols + c] = keep[(size_t) (i + 1) * cols + c];
+        keep[(size_t) (taps - 2) * cols + c] = proj[(size_t) r * ld + c];
+    }
 }
 
 __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __restrict__ proj, int64_t ld,
