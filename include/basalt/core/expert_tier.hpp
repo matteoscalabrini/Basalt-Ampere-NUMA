@@ -26,6 +26,7 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/peer_slot_plan.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -395,7 +396,7 @@ public:
     /// VRAM to keep free on the zero-based peer in peers().
     uint64_t peer_reserve_bytes(size_t peer) const { return (uint64_t) s_.peer_reserve_for(peer) << 20; }
     /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
-    int peer_homes() const { return homes_.peer; }
+    int peer_homes() const { return peer_max_homes_ > 0 ? peer_max_homes_ : homes_.peer; }
     /// Main card homes per layer (the same in every layer).
     int main_card_homes() const { return homes_.main; }
     /// The tables `locate` and `host_blob` answer from: each [layer * n_expert + e]'s card slot (or -1) and pinned RAM slot
@@ -766,20 +767,35 @@ private:
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
     std::vector<uint64_t> peer_init_room_;                    ///< [card] free peer VRAM before open_slots
     bool peer_compact_ = false;                               ///< true when peer slots use exact v8 per-expert sizes
+    uint64_t pin_map_reserve_ = 0;                            ///< per-card VRAM page-table reserve for pinned RAM tier
     bool peer_shadow_ram_ = false;                            ///< true when peer homes keep permanent RAM+NUMA shadows
-    uint64_t peer_shadow_pin_vram() const;                    ///< estimated per-peer GPU MMU VRAM overhead for peer shadows
+    bool peer_shadow_auto_ = false;                           ///< true when peer shadow RAM was auto-enabled (fallback allowed)
     uint64_t peer_prefill_keep(uint64_t room) const {
         if (s_.peer_prefill_reserve_bytes == 0) return 0;
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);
     }
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     core::policy::PeerSplit split_;               ///< split homes: every card holds a share of every layer (else empty)
+    core::policy::PeerExtraSlots peer_extra_;     ///< optional fractional per-layer peer slots above `split_`
+    std::vector<int64_t> peer_layer_lo_;          ///< [layer + 1] prefix sum into `peer_owner_`
+    int peer_max_homes_ = 0;                      ///< max peer homes across all layers
+    int peer_homes_of(int layer) const {
+        if (layer < 0 || (size_t) (layer + 1) >= peer_layer_lo_.size()) return homes_.peer;
+        return (int) (peer_layer_lo_[(size_t) layer + 1] - peer_layer_lo_[(size_t) layer]);
+    }
+    int64_t peer_slots_total() const {
+        return peer_layer_lo_.empty() ? (int64_t) n_layers_ * homes_.peer : peer_layer_lo_.back();
+    }
     /// The device address of (layer, e) on the second card holding it, or null.
     const uint8_t* peer_blob(int layer, int e) const;
     /// Peer rank n of `layer`: the card holding it and its slot in that card's own numbering.
-    int peer_card_of(int layer, int n) const { return split_.on() ? split_.card[(size_t) n] : layer_card_[(size_t) layer]; }
+    int peer_card_of(int layer, int n) const {
+        if (split_.on()) return peer_extra_.active() ? peer_extra_.card_of(split_, layer, n) : (int) split_.card[(size_t) n];
+        return layer_card_[(size_t) layer];
+    }
     int32_t peer_local_of(int layer, int n) const {
-        return split_.on() ? split_.local(layer, n) : core::policy::local_slot(blocks_, homes_.peer, layer, n);
+        if (split_.on()) return peer_extra_.active() ? peer_extra_.local_of(split_, layer, n) : split_.local(layer, n);
+        return core::policy::local_slot(blocks_, homes_.peer, layer, n);
     }
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;

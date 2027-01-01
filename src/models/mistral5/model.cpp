@@ -488,11 +488,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.vram_reserve_mib = reserve_mib_;   // the floor the tier's copies never grow into
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
-    // On Mistral 5 Flash multi-GPU, leave 1408 MiB per peer card when unset so peer GPUs compute their own
-    // experts in parallel during chunked prefill instead of copying 90+ GiB of weights back to GPU 0.
+    // On Mistral 5 Flash multi-GPU, leave 992 MiB per peer card post-pin (pinned RAM page tables are reserved
+    // separately before peer sizing) so peers keep full ring=6 parallel prefill buffers beside their slots.
     if (g.n_embd == 5632 && req.gpus.cards.size() > 1 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
-        s.peer_reserve_mib < 1408) {
-        s.peer_reserve_mib = 1408;
+        s.peer_reserve_mib < 992) {
+        s.peer_reserve_mib = 992;
     }
     const char* ps_env = std::getenv("BASALT_PEER_SPLIT");
     s.peer_split = (!ps_env || ps_env[0] != '0') && req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
@@ -551,6 +551,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
     // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,
@@ -580,7 +581,6 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
-    if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};

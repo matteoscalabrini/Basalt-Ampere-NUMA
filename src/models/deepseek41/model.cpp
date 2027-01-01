@@ -277,6 +277,21 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = tiers_.peer_reserve_mib;
     s.peer_reserves_mib = tiers_.peer_reserves_mib;
+    // With pinned RAM page tables reserved explicitly before peer sizing, default peer reserves only cover
+    // post-pin runtime graphs and 8K prefill reduction headroom (440 MiB for TP peers, 240 MiB for non-TP peers).
+    if (cards() == 1 && s.gpus.mode == program::GpuMode::Peer && s.gpus.cards.size() >= 2 &&
+        !tiers_.peer_reserve_given && tiers_.peer_reserves_mib.empty()) {
+        s.peer_reserves_mib.reserve(s.gpus.cards.size() - 1);
+        for (size_t i = 1; i < s.gpus.cards.size(); ++i) {
+            const int pdev = s.gpus.cards[i].device;
+            bool is_tp = false;
+            if (tp_attn_) {
+                for (int r = 1; r < tp_attn_->tp_n(); ++r)
+                    if (tp_attn_->device(r) == pdev) { is_tp = true; break; }
+            }
+            s.peer_reserves_mib.push_back(is_tp ? 440 : 240);
+        }
+    }
     s.expert_cache = tiers_.expert_cache;
     s.resident_budget = tiers_.resident_budget;
     if (cards() == 1) {
