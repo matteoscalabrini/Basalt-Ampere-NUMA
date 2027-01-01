@@ -127,7 +127,7 @@ Flow SessionRequest::read_to(int64_t to) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
                                   [&] { return first_turn_fresh ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
-                                  [&] { return rt_.next_batch_window(); })) return Flow::error;
+                                  [&] { runtime_.release_kept_prompt(); return rt_.next_batch_window(); })) return Flow::error;
         if (!rt_.drain_split_pipeline()) return Flow::error;
         mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
@@ -156,7 +156,7 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::proceed;
         }
         if (to == n - 1)
-            if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
+            if (const Flow flow = read_windows(to, reading_window_width(rt_.session())); flow != Flow::proceed) return flow;
     }
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
@@ -260,7 +260,8 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.images = spans.data();
             pr.n_images = (int) spans.size();
             pr.others = rt_.batch_running();
-            pr.queued_more = !runtime_.halted() && (pr.more || runtime_.admit_hold || runtime_.has_queued_request());
+            const bool follow_req = batch_first && (runtime_.admit_hold || runtime_.has_queued_request());
+            pr.queued_more = !runtime_.halted() && (pr.more || follow_req);
             if (pr.queued_more) runtime_.note_kept_prompt(rt_.active_slot());
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -313,9 +314,10 @@ Flow SessionRequest::read_to(int64_t to) {
             // beside running slots the chunk reads while their windows go on (read_beside); alone, or a chunk shorter than
             // the model reads beside, it reads at once and the windows run after it
             const bool beside = gs.beside;
-            pr.between = gs.between;
+            pr.between = gs.between && end < text_end;
             pr.others = rt_.batch_running();
-            pr.queued_more = !runtime_.halted() && (pr.more || runtime_.admit_hold || runtime_.has_queued_request());
+            const bool follow_req = batch_first && (runtime_.admit_hold || runtime_.has_queued_request());
+            pr.queued_more = !runtime_.halted() && (pr.more || follow_req);
             if (pr.queued_more) runtime_.note_kept_prompt(rt_.active_slot());
             bool failed = false;
             {

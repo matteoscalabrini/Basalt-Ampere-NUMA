@@ -143,6 +143,7 @@ bool SessionRuntime::writes_beside(const basalt::core::ConversationSource& src) 
 /// The windows run the other sessions and leave this one's buffers alone; no idle conversation leaves VRAM in them
 /// (pool_idle), whose park would wait for this write.  `failed`: a window failed, which ends the write.
 bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed) {
+    release_kept_prompt();   // running slots will decode beside this disk write
     failed = false;
     auto seg = Clock::now();
     int64_t windows = 0;

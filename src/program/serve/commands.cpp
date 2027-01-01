@@ -230,7 +230,7 @@ Flow Runtime::dispatch() {
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
-        if (!has_queued_request()) release_kept_prompt();
+        release_kept_prompt();
         if (!asleep) {
             vram_commit_sweep();
             kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
@@ -431,7 +431,7 @@ Flow Runtime::dispatch() {
     const Flow flow = run_request();
     if (flow != Flow::next) release_kept_prompt();
     if (flow == Flow::next && !batch_on()) {
-        if (!has_queued_request()) release_kept_prompt();
+        release_kept_prompt();
         slot_session(0).between_requests();
     }
     return flow;

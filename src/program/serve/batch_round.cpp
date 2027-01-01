@@ -265,11 +265,8 @@ bool Runtime::batch_round() {
                 const int b = slots_in[(size_t) i];
                 const BSlot& sl = bs[(size_t) b];
                 if (!sl.pend.empty()) {
-                    const basalt::model::ModelSession& ss = slot_session(b);
-                    const int fw = ss.prompt_fold_window();
-                    int width = fw > 1 ? fw : ss.max_window();
-                    if (ss.batch_rows() > 0) width = std::min(width, ss.batch_rows());
-                    const int forced = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, width);
+                    const int forced = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check,
+                                                          reading_window_width(slot_session(b)));
                     if (forced > 1) reading_extra += forced - 1;
                     continue;
                 }
@@ -337,14 +334,23 @@ bool Runtime::batch_round() {
             confident = total_act > 1;
             if (confident) per_slot_cap = std::min(cap, kSpecMax + 1);
             std::vector<std::vector<double>> joint(slots_in.size());
+            int reading_extra = 0;
             for (int i = 0; i < n_local; ++i) {
-                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                const int b = slots_in[(size_t) i];
+                const BSlot& sl = bs[(size_t) b];
+                if (!sl.pend.empty()) {
+                    const int forced = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check,
+                                                          reading_window_width(slot_session(b)));
+                    if (forced > 1) reading_extra += forced - 1;
+                    continue;
+                }
                 double all = 1.0;
                 const int max_k = std::min(sl.n_dr, std::max(0, per_slot_cap - 1));
                 for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
+            const int draft_cap = std::max(n_local, cap - reading_extra);
             const std::vector<int> share =
-                confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act) : batch_shares(joint, cap);
+                confident ? batch_confident_shares(joint, (int) bs.size(), draft_cap, total_act) : batch_shares(joint, draft_cap);
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = confident;
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], std::min(share[(size_t) i], per_slot_cap));

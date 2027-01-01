@@ -7,6 +7,7 @@
 #include "decode_gaps.hpp"
 #include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
+#include "prompt_parts.hpp"
 #include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -707,5 +708,21 @@ public:
     bool batch_on();
     bool try_next_line(std::string& out);
 };
+
+/// Width of one folded prompt-reading window (`w.reading`) for `s`: uses `prompt_fold_window()` when > 1
+/// (capped to `batch_rows()` when set) and falls back to `max_window()`.
+inline int reading_window_width(const basalt::model::ModelSession& s) {
+    const int fw = s.prompt_fold_window();
+    int width = fw > 1 ? fw : s.max_window();
+    if (s.batch_rows() > 0) width = std::min(width, s.batch_rows());
+    return std::max(1, width);
+}
+
+/// Rows a batch slot needs backed for its next window: covers `w.reading` forced rows when `prompt_fold_window() > max_window()`.
+inline int slot_next_window_cap(const basalt::model::ModelSession& s, const Runtime::BSlot& sl) {
+    if (sl.pend.empty()) return s.max_window();
+    const int reading_rows = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, reading_window_width(s));
+    return std::max(s.max_window(), reading_rows);
+}
 
 }  // namespace basalt::program::serve

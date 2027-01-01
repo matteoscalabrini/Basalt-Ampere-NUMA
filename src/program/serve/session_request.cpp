@@ -357,7 +357,7 @@ void SessionRequest::prompt_sfx_end() {
 }
 
 Flow SessionRequest::prompt_end() {
-    const bool follow = !runtime_.halted() && !cancelled && yielded_at < 0 &&
+    const bool follow = batch_first && !runtime_.halted() && !cancelled && yielded_at < 0 &&
                         (runtime_.admit_hold || runtime_.has_queued_request());
     if (follow) {
         rt_.session().admissions_follow(true);
