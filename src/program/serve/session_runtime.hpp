@@ -70,6 +70,8 @@ public:
     void print_info() override;
     bool prompt_window_ready();
     bool read_window_ready();
+    /// Beside a chunk or disk restore: a STOP ends the read, not the running slots, so their windows go on.
+    bool beside_window_ready();
     bool next_batch_window() override;
     bool swap_out(int b);
     bool swap_in(int b);
@@ -347,6 +349,8 @@ private:
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     void slot_init(BSlot& sl) override;
     bool disk_kv_in_files(bool whole) const override { return !whole && rt_.session().streams_cells(); }
+    Flow load_disk(const basalt::core::ConversationStore::Match& m, uint64_t bytes, bool in_files,
+                   basalt::core::SavedConversation& out, std::string& error, bool& ok) override;
     Flow restore_image() override;
     void retain_image() override;
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }

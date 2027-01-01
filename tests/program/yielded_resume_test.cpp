@@ -5,6 +5,7 @@
 #include "session_runtime.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/progress.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -17,6 +18,12 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <csignal>
+#include <fcntl.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 using namespace basalt::program::serve;
 
@@ -45,8 +52,10 @@ struct YieldSession final : basalt::model::ModelSession {
     int img_calls = 0;
     int decode_calls = 0;
     std::vector<std::pair<int64_t, int>> chunks;
+    int64_t restored_pos = -1;
     std::function<void(int64_t, int)> on_chunk;
     std::function<void()> on_image;
+    std::function<void()> on_restore;
 
     int prefill_window_rows() const override { return grid; }
     int prefill_alone_rows() const override { return grid; }
@@ -110,6 +119,13 @@ struct YieldSession final : basalt::model::ModelSession {
         whole_from = 0;
         return {};
     }
+    basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>&, int64_t positions) override {
+        if (on_restore) on_restore();
+        restored_pos = positions;
+        pos_held = positions;
+        whole_from = 0;
+        return {};
+    }
 
     void kv_trim(int64_t positions) override {
         const int64_t keep = std::max<int64_t>(0, positions);
@@ -141,8 +157,8 @@ struct Harness {
     std::unique_ptr<SessionRuntime> rt;
     std::vector<YieldSession*> sessions;
 
-    explicit Harness(int n_slots = 2) {
-        opts.max_context = 4096;
+    explicit Harness(int n_slots = 2, int64_t max_ctx = 4096) {
+        opts.max_context = max_ctx;
         opts.prompt_cache = 256;
         opts.batch = n_slots;
         opts.turn_token = kTurnTok;
@@ -169,13 +185,35 @@ struct Harness {
         return s;
     }
 
-    Flow admit_text(int slot, const std::vector<int32_t>& ids) {
+    Flow admit_text(int slot, const std::vector<int32_t>& ids, int64_t max_new = 4) {
         rt->solo_slot = -1;
         rt->admit_slot = slot;
-        rt->admit_max_new = 4;
+        rt->admit_max_new = max_new;
         rt->line = "GEN 1 " + join_ids(ids);
         SessionRequest req(*rt);
         return req.execute();
+    }
+
+    uint64_t hold(const std::vector<int32_t>& ids) {
+        Runtime::HeldPrompt prompt;
+        prompt.ids = ids;
+        return rt->hold_prompt(std::move(prompt));
+    }
+
+    int64_t admit_handle(int slot, uint64_t handle, bool more = false, int64_t outputs = 4) {
+        {
+            std::lock_guard<std::mutex> lock(rt->in_mu);
+            rt->in_lines.push_back("BGEN " + std::to_string(slot) + " " + std::to_string(outputs) +
+                (more ? " more=1" : "") + " #" + std::to_string(handle));
+        }
+        CHECK(rt->dispatch() == Flow::next);
+        return rt->pp_from;
+    }
+
+    void finish_slots(int limit = 256) {
+        int rounds = 0;
+        while (rt->batch_running() && ++rounds <= limit) CHECK(rt->next_batch_window());
+        CHECK(!rt->batch_running());
     }
 
     Flow admit_geni(int slot, const std::filesystem::path& manifest, const std::vector<int32_t>& ids) {
@@ -305,7 +343,119 @@ int main() {
         CHECK(s->img_calls == (longer ? 1 : 2));
     }
 
-    // 3. Non-zero kv_trim does not clear whole_from; kv_trim(0) does.
+    // 3. Async NVMe disk restore beside running decode windows: running slot advances during disk read,
+    // landed bytes advance, restore_reserved and checks_read clear on completion, and eviction pin / watchdog /
+    // STOP semantics hold when the read blocks.
+    {
+        auto make_disk_image = [](const std::vector<int32_t>& ids) {
+            basalt::core::SavedConversation saved;
+            saved.live.ids = ids;
+            saved.checkpoints.push_back(saved.live);
+            basalt::core::ConversationKv kv;
+            kv.cells = (int64_t) ids.size();
+            kv.page_size = 1;
+            kv.k.resize((size_t) ids.size() * 256);
+            kv.k.visit(0, kv.k.size(), [](uint8_t* ptr, size_t n, size_t) {
+                std::memset(ptr, 0x3c, n);
+                return true;
+            });
+            saved.kv.push_back(std::move(kv));
+            return saved;
+        };
+        const std::vector<int32_t> prompt(8193, 17);
+        const std::vector<int32_t> prefix(prompt.begin(), prompt.end() - 1);
+        {
+            const std::string ddir = (dir / "disk-beside").string();
+            Harness h(2, 16384);
+            h.opts.conversation_cache_min_tokens = 0;
+            h.opts.conversation_cache_min_free_mib = 0;
+            h.opts.turn_token = -1;
+            auto& store = h.rt->disk;
+            std::string serr;
+            CHECK(store.open(ddir, 17, 16 << 20, serr));
+            CHECK(store.put(make_disk_image(prefix), 16 << 20));
+            store.flush();
+            std::vector<int32_t> other(128, 5);
+            h.admit_handle(0, h.hold(other), true, 64);
+            const int64_t before = h.rt->bs[0].p;
+            int64_t at_restore = -1;
+            h.sessions[1]->on_restore = [&] { at_restore = h.rt->bs[0].p; };
+            CHECK(h.admit_handle(1, h.hold(prompt), false, 4) == 8192);
+            CHECK(h.sessions[1]->restored_pos == 8192);
+            CHECK(at_restore > before);
+            CHECK(h.rt->restore_reserved == 0 && !h.rt->checks_read);
+            CHECK(store.landed() > 0);
+            h.finish_slots();
+        }
+#ifdef __linux__
+        auto within = [](int ms, auto&& done) {
+            for (; ms > 0 && !done(); --ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return done();
+        };
+        for (const bool stop : {false, true}) {
+            const std::string hdir = (dir / (stop ? "disk-hang-stop" : "disk-hang")).string();
+            uint64_t counted = 0;
+            for (const bool sizing : {true, false}) {
+                Harness h(2, 120000);
+                h.opts.conversation_cache_min_tokens = 0;
+                h.opts.conversation_cache_min_free_mib = 0;
+                h.opts.turn_token = -1;
+                auto& rt = *h.rt;
+                auto& store = rt.disk;
+                std::string serr;
+                CHECK(store.open(hdir, 17, sizing ? (16 << 20) : counted * 3 / 2, serr));
+                if (sizing) {
+                    CHECK(store.put(make_disk_image(prefix), 16 << 20));
+                    store.flush();
+                    counted = store.stats().counted;
+                    continue;
+                }
+                int fd = -1;
+                for (const auto& f : std::filesystem::directory_iterator(hdir))
+                    if (f.path().filename().string().find("-s") != std::string::npos)
+                        fd = ::open(f.path().c_str(), O_RDWR | O_CLOEXEC);
+                const auto old = std::signal(SIGIO, SIG_IGN);
+                if (fd < 0 || ::fcntl(fd, F_SETLEASE, F_WRLCK) != 0) {
+                    CHECK(fd >= 0);
+                    std::puts("SKIP: this file system gives no lease");
+                } else {
+                    h.admit_handle(0, h.hold(std::vector<int32_t>(128, 5)), true, stop ? 100000 : 64);
+                    auto second = make_disk_image(std::vector<int32_t>(8192, 23));
+                    const auto beats = [] { return basalt::core::progress().beats.load(); };
+                    bool waits = false, kept = false, as_meant = false;
+                    std::thread other([&] {
+                        waits = within(10000, [&] { return ::fcntl(fd, F_GETLEASE) != F_WRLCK; });
+                        kept = !store.put(std::move(second), 16 << 20);
+                        if (stop) {
+                            rt.stop_req.store(true);
+                            const uint64_t from = beats();
+                            as_meant = within(5000, [&] { return beats() > from + 100; });
+                        } else {
+                            as_meant = within(50, [&] {
+                                const uint64_t from = beats();
+                                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                                return beats() == from;
+                            });
+                        }
+                        ::fcntl(fd, F_SETLEASE, F_UNLCK);
+                    });
+                    const int64_t from = h.admit_handle(1, h.hold(prompt), false, 4);
+                    other.join();
+                    CHECK(waits);
+                    CHECK(kept);
+                    CHECK(as_meant);
+                    if (!stop) CHECK(from == 8192);
+                    rt.bs[0].stop = true;
+                    h.finish_slots();
+                }
+                if (fd >= 0) ::close(fd);
+                std::signal(SIGIO, old);
+            }
+        }
+#endif
+    }
+
+    // 4. Non-zero kv_trim does not clear whole_from; kv_trim(0) does.
     {
         YieldSession s;
         s.whole_from = 495;

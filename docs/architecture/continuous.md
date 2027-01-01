@@ -43,6 +43,8 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   Preempted slots resume oldest first once the pool backs them (`restore_cells`, the state written back and
   `running_restored`), and no admission runs while one waits. A swapped slot's tokens are the ones it gives unpreempted:
   the cells and the state come back as they were, and nothing is read again.
+- **Restore from disk.** A conversation read back from the disk tier for a new request is read on a worker thread while
+  the running slots keep their windows.
 - **Counts.** After each round the engine says `INFO running=N preempted=N preemptions=N preempted_slots=...`; the server
   shows running, queued and preempted in `/v1/status` and marks a preempted slot in `/slots`.
 

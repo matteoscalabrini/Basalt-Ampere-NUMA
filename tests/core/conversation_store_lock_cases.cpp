@@ -37,7 +37,9 @@ void put_failure_keeps_stored(const std::string& dir, uint64_t id) {
         SavedConversation got;
         const std::vector<int32_t> p = prompt_at(ids, ids.size());
         const auto m = st.best(p.data(), p.size(), {}, 0);
+        const uint64_t landed0 = st.landed();
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, img.kv));
+        CHECK(st.landed() > landed0);
         std::error_code ec;
         std::filesystem::remove_all(std::filesystem::path(std::u8string(blocker.begin(), blocker.end())), ec);
         // a writer lock held briefly: the queued write waits for it and lands

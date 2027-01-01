@@ -139,8 +139,11 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
 bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
     uint64_t guard_floor = 0;
     const bool guard_ok = basalt::platform::ram_guard_level(nullptr, &guard_floor) == basalt::platform::RamLevel::Ok;
+    const uint64_t total_need = need > std::numeric_limits<uint64_t>::max() - restore_reserved
+                                    ? std::numeric_limits<uint64_t>::max()
+                                    : need + restore_reserved;
     const basalt::core::Admission a = basalt::core::conversation_admission(
-        guard_ok, guard_floor, basalt::core::conversation_available_memory(), need, floor);
+        guard_ok, guard_floor, basalt::core::conversation_available_memory(), total_need, floor);
     if (verdict) *verdict = a;
     return (bool) a;
 }
