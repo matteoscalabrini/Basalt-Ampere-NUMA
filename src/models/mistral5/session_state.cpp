@@ -45,6 +45,16 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     // cells leave it takes back (a prompt's lend stays until the prompt ends)
     core::ExpertTier* const tier = m_.tier();
     bool lent = false;
+    bool shrunk = false;
+    const auto restore_ext = [&](std::string& rerr) {
+        if (lent) return take_back(rerr);
+        if (!shrunk) return true;
+        tier->grow();
+        if (!m_.experts()->prompt_begin(stream_, rerr)) return false;
+        if (cudaStreamSynchronize(stream_) == cudaSuccess) return true;
+        rerr = "cannot restore the expert tables after growing caches";
+        return false;
+    };
     for (int attempt = 0;; ++attempt) {
         bool short_pool = false;
         std::string e;
@@ -56,12 +66,13 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             pool_short = pk_.growth(positions) > pool.pool.free();
         }
         if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
+            if (!restore_ext(err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
         }
         if (tier->frozen() || attempt == 3) {
-            if (lent && !take_back(err)) return false;
+            if (!restore_ext(err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
@@ -73,6 +84,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
         if (attempt == 0) {
             tier->shrink();
+            shrunk = true;
         } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) {
             lent = true;
         } else {
@@ -86,7 +98,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return !lent || take_back(err);
+    return restore_ext(err);
 }
 
 // The tier's copies back where the card has room for them (they refill), its tables rebuilt.
@@ -95,7 +107,11 @@ bool Session::take_back(std::string& err) {
     std::string r;
     if (!tier->reclaim(r, true))
         basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
-    return m_.experts()->prompt_begin(stream_, err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    tier->grow();
+    if (!m_.experts()->prompt_begin(stream_, err)) return false;
+    if (cudaStreamSynchronize(stream_) == cudaSuccess) return true;
+    err = "cannot restore the expert tables after reclaiming copies";
+    return false;
 }
 
 model::Result Session::ensured(int64_t positions) {
