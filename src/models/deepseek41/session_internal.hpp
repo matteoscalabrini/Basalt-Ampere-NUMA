@@ -227,6 +227,11 @@ public:
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     // session_prompt.cpp
     void end_prompt() override;
+    void admissions_follow(bool more) override { m_.keep_prompt_open() = more; }
+    model::Result round_begin(int) override {
+        reclaim_lent_prompt();
+        return {};
+    }
     model::Result set_logit_bias(const float* bias) override;
     // session_decode.cpp
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
@@ -300,8 +305,9 @@ private:
     std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
     int64_t saved_lookups_ = 0;
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err, int min_cap = prefillp::kMinChunk);
-    uint64_t prefill_lend_bytes(int tokens) const;
+    bool make_prefill_fit(int tokens, std::string& err, int min_cap = prefillp::kMinChunk,
+                          bool use_short_margin = false);
+    uint64_t prefill_lend_bytes(int tokens, bool short_lend = false) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
@@ -313,7 +319,8 @@ private:
     void forget_tier_use();
     void detach_short_prompt();
     void release_short_prompt();
-    void close_prompt_path(bool reset_prompt = true);
+    void reclaim_lent_prompt();
+    void close_prompt_path(bool reset_prompt = true, bool keep_open = false);
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp

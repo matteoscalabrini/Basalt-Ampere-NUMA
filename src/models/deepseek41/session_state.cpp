@@ -6,6 +6,7 @@
 namespace basalt::models::deepseek41 {
 
 void Session::between_requests() {
+    reclaim_lent_prompt();
     for (int card = 0; card < m_.cards(); ++card) {
         if (const auto& t = m_.shared_tier(card).tier; t && t->peer_shadow_ram()) {
             core::OnDevice here(m_.card_device(card));
@@ -18,6 +19,7 @@ void Session::between_requests() {
 }
 
 void Session::end_serving() {
+    reclaim_lent_prompt();
     if (!m_.tiers().expert_profile_save.empty()) save_profile("exit");
 }
 
@@ -85,9 +87,11 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
         if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    m_.keep_prompt_open() = false;
     release_short_prompt();
     expert_slots = 0;
     if (low) {
+        m_.prompt_tier_lent() = false;
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             t[c]->lend_all();
@@ -107,6 +111,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
             if (!t[c]->grow_finish()) grew = false;
         }
         if (!grew) return {model::Status::Error, "failed to grow the VRAM expert tiers"};
+        m_.prompt_tier_lent() = false;
     }
     for (int c = 0; c < nc_; ++c) expert_slots += t[c]->gpu_slots();
     return {};
@@ -120,6 +125,7 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
         if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    reclaim_lent_prompt();
     release_short_prompt();
     expert_slots = 0;
     for (int c = 0; c < nc_; ++c) {

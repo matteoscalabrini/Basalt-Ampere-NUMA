@@ -453,8 +453,53 @@ int main() {
         CHECK(attn_batch_cacheable(256));
         CHECK(attn_batch_cacheable(kShortChunk));
         CHECK(attn_batch_cacheable(kShortPrompt));
-        CHECK(!attn_batch_cacheable(kShortPrompt + 1));
+        CHECK(attn_batch_cacheable(kGridChunk));
+        CHECK(!attn_batch_cacheable(kGridChunk + 1));
         CHECK(!attn_batch_cacheable(kMaxChunk));
+
+        // Burst-kept lent workspace reuse across queued short and grid-sized prompts.
+        CHECK(shared_prefill_reusable(true, false, kShortChunk, 700));
+        CHECK(!shared_prefill_reusable(false, false, kShortChunk, 3000));
+        CHECK(shared_prefill_reusable(true, true, kShortChunk, 813));
+        CHECK(shared_prefill_reusable(true, true, kShortChunk, 1536));
+        CHECK(!shared_prefill_reusable(false, true, kShortChunk, 3000));
+        CHECK(shared_prefill_reusable(true, true, kGridChunk, 813));
+        CHECK(shared_prefill_reusable(false, true, kGridChunk, 3000));
+        CHECK(shared_prefill_reusable(false, true, kGridChunk, 8192));
+        CHECK(shared_prefill_reusable(true, false, 512, 700));
+        CHECK(shared_prefill_reusable(true, false, 512, 1536));
+        CHECK(shared_prefill_reusable(true, false, 256, 700));
+        CHECK(!shared_prefill_reusable(true, false, 256, 1536));
+        CHECK(shared_prefill_reusable(true, true, 512, 700));
+
+        // Pre-lend minimum chunk allows short prompts (<= kShortPrompt) to try smaller chunks beside the warm
+        // tier before lending, while 2K-4K+ long prompts still require their full power-of-two target.
+        CHECK(pre_lend_min_chunk(642, true) == kMinChunk);
+        CHECK(pre_lend_min_chunk(813, true) == kMinChunk);
+        CHECK(pre_lend_min_chunk(1024, true) == kMinChunk);
+        CHECK(pre_lend_min_chunk(1536, true) == 512);
+        CHECK(pre_lend_min_chunk(2048, true) == 512);
+        CHECK(pre_lend_min_chunk(2900, false) == 4096);
+        CHECK(pre_lend_min_chunk(4096, false) == 4096);
+        CHECK(pre_lend_min_chunk(8192, false) == kHomeChunk);
+        CHECK(pre_lend_min_chunk(16384, false) == kHomeChunk);
+
+        // Lend target avoids double-counting free_floor and keeps short-prompt lends compact.
+        Dims dl{};
+        dl.n_embd = 5120; dl.n_used = 6; dl.n_expert = 384; dl.n_ff_exp = 2304;
+        dl.expert_blob_bytes = 11ull << 20; dl.attn_fixed_bytes = 370ull << 20;
+        const uint64_t floor_512 = 512ull << 20;
+        const uint64_t tp_128 = 128ull << 20;
+        const uint64_t s_lend = lend_target_bytes(dl, 642, floor_512, tp_128, /*short_lend=*/true);
+        const uint64_t l_lend = lend_target_bytes(dl, 642, floor_512, tp_128, /*short_lend=*/false);
+        CHECK(s_lend + floor_512 == chunk_bytes(dl, 1024, 642) + floor_512 + tp_128 + (128ull << 20));
+        CHECK(l_lend + floor_512 == chunk_bytes(dl, 1024, 642) + kMargin + tp_128 + (256ull << 20));
+        CHECK(s_lend < l_lend);
+        // Short lend caps chunk target at kShortChunk (1024) even for 1K-2K prompts to minimize expert evictions.
+        CHECK(lend_target_bytes(dl, 1536, floor_512, tp_128, true) + floor_512 ==
+              chunk_bytes(dl, kShortChunk, 1536) + floor_512 + tp_128 + (128ull << 20));
+        // With zero floor, short lend still covers kShortMargin + slack.
+        CHECK(lend_target_bytes(dl, 642, 0, 0, true) == chunk_bytes(dl, 1024, 642) + kShortMargin + (128ull << 20));
     }
 
     if (g_fail) return 1;

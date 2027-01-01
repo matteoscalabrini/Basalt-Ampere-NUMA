@@ -17,6 +17,7 @@ bool Session::batch_ready() const {
 // What step() does before the layers, on this session's stream: the draw, the drafter's rows of the last window, the
 // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    reclaim_lent_prompt();
     const int T = r.n_tokens;
     if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
         err = "a batch window of " + std::to_string(T) + " rows without row picks";
@@ -32,6 +33,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
+    reclaim_lent_prompt();
     const int T = r.n_tokens;
     if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
         err = "a batch window of " + std::to_string(T) + " rows without row picks";

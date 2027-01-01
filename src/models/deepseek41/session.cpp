@@ -17,12 +17,14 @@ Session::~Session() {
         for (ngram::PleReader::Ticket& t : reads) finish_read(t);
     vis_.reset();
     const bool was_holder = m_.short_prompt_holder() == this || (prefill_ && prefill_ == m_.shared_prefill());
+    const bool had_prefill = prefill_ != nullptr;
     if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
     if (prefill_) {
         prefill_->detach();
         prefill_.reset();
     }
     if (was_holder) m_.clear_shared_prefill();
+    if ((was_holder || had_prefill) && m_.prompt_tier_lent() && op_[0]) reclaim_lent_prompt();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c].reset();

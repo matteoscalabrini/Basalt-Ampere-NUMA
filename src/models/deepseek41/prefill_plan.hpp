@@ -47,7 +47,30 @@ inline bool short_prefill_reusable(bool short_prompt, int cached_cap, int tokens
 }
 
 /// Whether an AttnBatch sized for `max_tokens` belongs in the model's reusable prompt cache.
-inline bool attn_batch_cacheable(int max_tokens) { return max_tokens > 0 && max_tokens <= kShortPrompt; }
+inline bool attn_batch_cacheable(int max_tokens) { return max_tokens > 0 && max_tokens <= kGridChunk; }
+
+/// Minimum chunk size required BEFORE lending the VRAM expert tier.
+/// Long prompts (> kShortPrompt, e.g. 2K-4K) keep their full power-of-two target up to kHomeChunk so
+/// they lend tail slots once instead of shredding into 9-16 tiny 256-tok chunks; short prompts
+/// (<= kShortPrompt) allow smaller chunks (256 for <= kShortChunk, 512 for 1K-2K) so 513-2048 token
+/// tool outputs can fit beside the warm GPU-0 tier without lending or evicting experts.
+inline int pre_lend_min_chunk(int plan_tokens, bool short_prompt) {
+    if (short_prompt) return plan_tokens <= kShortChunk ? kMinChunk : std::min(512, kShortChunk);
+    int want = kMaxChunk;
+    while (want / 2 >= plan_tokens && want / 2 >= kMinChunk) want /= 2;
+    return std::min(want, kHomeChunk);
+}
+
+/// Whether a cached Prefill workspace of capacity `cached_cap` (standing non-lent short-prompt or burst-kept
+/// lent workspace across queued admissions) satisfies a new prompt of `tokens` without reallocating.
+/// Short prompts reuse any cached workspace at or above their pre-lend minimum chunk so a tight 512-tok
+/// standing workspace beside the warm tier is not freed and reallocated on every 513..2048-tok delta.
+inline bool shared_prefill_reusable(bool short_prompt, bool cached_lent, int cached_cap, int tokens) {
+    if (cached_cap <= 0 || tokens <= 0) return false;
+    if (short_prompt) return cached_cap >= std::min({tokens, kShortChunk, pre_lend_min_chunk(tokens, true)});
+    if (!cached_lent) return false;
+    return cached_cap >= std::min(tokens, kGridChunk);
+}
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
@@ -192,6 +215,20 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     // STQ/EXL3 packs do not run the MMQ read-ahead ring, so they do not allocate ahead_bytes(d).
     return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+}
+
+/// Bytes to request from ExpertTier::lend(bytes), which targets `free_b >= bytes + free_floor`.
+/// Subtracting `free_floor` avoids double-counting the VRAM reserve, and `short_lend` uses `kShortMargin`
+/// plus compact slack (128 MiB) so unavoidable short-prompt lends evict only the minimal tail segments.
+inline uint64_t lend_target_bytes(const Dims& d, int tokens, uint64_t free_floor, uint64_t extra_bytes,
+                                  bool short_lend) {
+    int c = kMaxChunk;
+    while (c / 2 >= tokens && c / 2 >= kMinChunk) c /= 2;
+    if (short_lend) c = std::min(c, kShortChunk);
+    const uint64_t margin = std::max(short_lend ? kShortMargin : kMargin, free_floor);
+    const uint64_t slack = short_lend ? (128ull << 20) : (256ull << 20);
+    const uint64_t target = chunk_bytes(d, c, tokens) + margin + extra_bytes + slack;
+    return target > free_floor ? target - free_floor : (128ull << 20);
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.

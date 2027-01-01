@@ -35,6 +35,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                             : (dump_dir_.empty() && wide_w >= 6)  ? std::max(base_tail, 192)
                                                                   : base_tail;
         if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
+            reclaim_lent_prompt();
             if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
@@ -43,19 +44,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             return {};
         }
         {
-            if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
+            const bool short_plan = plan_tokens <= prefillp::kShortPrompt;
+            if (m_.shared_prefill() &&
+                !prefillp::shared_prefill_reusable(short_plan, m_.prompt_tier_lent(),
+                                                   m_.shared_prefill()->capacity(), plan_tokens))
+                release_short_prompt();
             open_prompt_path(plan_tokens);
-            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens, /*short_lend=*/false));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
-            auto pre_lend_min_cap = [](int plan_t, bool beside) {
-                int want = prefillp::kMaxChunk;
-                while (want / 2 >= plan_t && want / 2 >= prefillp::kMinChunk) want /= 2;
-                const int ceil_cap = beside ? prefillp::kShortChunk : prefillp::kHomeChunk;
-                return std::min(want, ceil_cap);
-            };
-            const int want_min = pre_lend_min_cap(plan_tokens, short_prompt_);
-            if (!prefill_ && !make_prefill_fit(plan_tokens, err, want_min)) {
+            const int want_min = prefillp::pre_lend_min_chunk(plan_tokens, short_prompt_);
+            if (!prefill_ && !make_prefill_fit(plan_tokens, err, want_min, /*use_short_margin=*/short_plan)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
                 if (r.n_tokens < step_tail) {
@@ -63,8 +62,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                         short_prompt_ = false;
                         if (!r.more) in_prompt_ = false;
                     } else {
-                        close_prompt_path(/*reset_prompt=*/!r.more);
+                        close_prompt_path(/*reset_prompt=*/!r.more, /*keep_open=*/false);
                     }
+                    reclaim_lent_prompt();
                     if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                         in_prompt_ = false;
                         return {model::Status::Error, err};
@@ -73,11 +73,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 }
                 err.clear();
                 short_prompt_ = false;
-                lend_tiers(prefill_lend_bytes(plan_tokens));
-                if (!make_prefill_fit(plan_tokens, err)) {
+                lend_tiers(prefill_lend_bytes(plan_tokens, short_plan));
+                if (!make_prefill_fit(plan_tokens, err, prefillp::kMinChunk, /*use_short_margin=*/short_plan)) {
                     err.clear();
                     lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    if (!make_prefill_fit(plan_tokens, err, prefillp::kMinChunk, /*use_short_margin=*/short_plan))
+                        return prompt_no_room(err);
                 }
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
@@ -87,16 +88,19 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
-                close_prompt_path();
+                // Ready for PrefillRequest::queued_more at integration: `!r.between && (r.queued_more || m_.keep_prompt_open())`.
+                const bool keep_open = !r.between && m_.keep_prompt_open();
+                close_prompt_path(/*reset_prompt=*/true, keep_open);
             } else if (r.between) {   // the windows run on the whole tier between the chunks
                 reopen_plan_ = plan_tokens;
-                close_prompt_path(/*reset_prompt=*/false);
+                close_prompt_path(/*reset_prompt=*/false, /*keep_open=*/false);
             }
         }
         return {};
     }
     // a short tail of a read in chunks takes the decode path on the whole tier, as after a read that closed for the windows
-    if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false);
+    if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false, /*keep_open=*/false);
+    reclaim_lent_prompt();
     {
         std::string err;
         if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
@@ -129,9 +133,12 @@ void Session::end_prompt() {
     reopen_plan_ = 0;
     last_drawn_.drawn = false;
     has_sampling_ = false;
+    const bool keep_open = m_.keep_prompt_open();
     if (prefill_) {
         prefill_->cancel_ahead();
-        close_prompt_path();
+        close_prompt_path(/*reset_prompt=*/true, keep_open);
+    } else if (m_.prompt_tier_lent() && !keep_open) {
+        reclaim_lent_prompt();
     }
 }
 
@@ -170,6 +177,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         return true;
     };
     if (!vis_) {
+        reclaim_lent_prompt();
         release_short_prompt();
         cudaStreamSynchronize(stream_on(0));
         vis_borrowed_ = true;
@@ -236,23 +244,26 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     sync_rewind(pos);
     settle_tier();
     std::string err;
-    if (n_rows > prefillp::kShortPrompt) release_short_prompt();
+    const bool short_emb = n_rows <= prefillp::kShortPrompt;
+    if (m_.shared_prefill() &&
+        !prefillp::shared_prefill_reusable(short_emb, m_.prompt_tier_lent(),
+                                           m_.shared_prefill()->capacity(), n_rows))
+        release_short_prompt();
     if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
     open_prompt_path(n_rows);
     if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
-    int emb_want = prefillp::kMaxChunk;
-    while (emb_want / 2 >= n_rows && emb_want / 2 >= prefillp::kMinChunk) emb_want /= 2;
-    const int emb_min = std::min(emb_want, short_prompt_ ? prefillp::kShortChunk : prefillp::kHomeChunk);
-    if (!prefill_ && !make_prefill_fit(n_rows, err, emb_min)) {
+    const int emb_min = prefillp::pre_lend_min_chunk(n_rows, short_prompt_);
+    if (!prefill_ && !make_prefill_fit(n_rows, err, emb_min, /*use_short_margin=*/short_emb)) {
         err.clear();
         short_prompt_ = false;
-        lend_tiers(prefill_lend_bytes(n_rows));
-        if (!make_prefill_fit(n_rows, err)) {
+        lend_tiers(prefill_lend_bytes(n_rows, short_emb));
+        if (!make_prefill_fit(n_rows, err, prefillp::kMinChunk, /*use_short_margin=*/short_emb)) {
             err.clear();
             lend_tiers();
-            if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
+            if (!make_prefill_fit(n_rows, err, prefillp::kMinChunk, /*use_short_margin=*/short_emb))
+                return prompt_no_room(err);
         }
     }
     if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
@@ -278,23 +289,28 @@ model::Result Session::kv_back(int64_t positions) {
 // which it gives back before the next prompt allocates them again.
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
-bool Session::make_prefill_fit(int tokens, std::string& err, int min_cap) {
-    // One session at a time holds the short-prompt workspace bound to its ops/streams. Rebind the shared
-    // Prefill + AttnBatch directly when switching slots so short prompts avoid cudaFree/cudaMalloc churn.
+bool Session::make_prefill_fit(int tokens, std::string& err, int min_cap, bool use_short_margin) {
+    // One session at a time holds the shared workspace bound to its ops/streams. Rebind the shared
+    // Prefill + AttnBatch directly when switching slots so short and queued prompts avoid cudaFree/cudaMalloc churn.
     void*& holder = m_.short_prompt_holder();
     if (holder && holder != this) static_cast<Session*>(holder)->detach_short_prompt();
-    if (m_.shared_prefill() && prefillp::short_prefill_reusable(short_prompt_, m_.shared_prefill()->capacity(), tokens)) {
+    if (m_.prompt_tier_lent()) short_prompt_ = false;
+    const bool short_plan = short_prompt_ || use_short_margin;
+    if (m_.shared_prefill() &&
+        prefillp::shared_prefill_reusable(short_plan, m_.prompt_tier_lent(),
+                                          m_.shared_prefill()->capacity(), tokens)) {
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
         if (m_.shared_prefill()->rebind(ops_a, sts, err)) {
             prefill_ = m_.shared_prefill();
+            if (m_.prompt_tier_lent()) short_prompt_ = false;
             holder = this;
             return true;
         }
         err.clear();
         m_.clear_shared_prefill();
     } else if (m_.shared_prefill()) {
-        // Long prompt or cached short workspace too small for `tokens`: release VRAM before planning.
+        // Long prompt or cached workspace too small for `tokens`: release VRAM before planning.
         if (holder == this) holder = nullptr;
         m_.clear_shared_prefill();
     }
@@ -317,7 +333,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_cap) {
     for (int c = 0; c < nc_; ++c)
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
-    const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
+    const uint64_t margin = std::max((beside || use_short_margin) ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
     // A short read keeps its reusable short-chunk workspace, and a read longer than kShortChunk (1025..2048) is
     // planned as one chunk when the room beside the tier holds it so a short tail does not open a second chunk.
     // plan_chunk() still narrows to kShortChunk/eff_min if tight, and reads < kShortChunk keep asking for kShortChunk.
@@ -360,18 +376,23 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_cap) {
     return false;
 }
 
-uint64_t Session::prefill_lend_bytes(int tokens) const {
+uint64_t Session::prefill_lend_bytes(int tokens, bool short_lend) const {
     prefillp::Dims d = m_.prompt_dims();
     attn_batch_wide_bytes(m_.pack(), d.attn_in_bytes, d.attn_out_bytes);
-    int c = prefillp::kMaxChunk;
-    while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (512ull << 20);
+    std::string te;
+    uint64_t floor_b = 0;
+    for (int c = 0; c < nc_; ++c)
+        if (const core::ExpertTier* tier = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(te) : nullptr)
+            floor_b = std::max(floor_b, tier->free_floor());
+    const uint64_t tp_extra = m_.tp_attn() ? (128ull << 20) : 0;
+    return prefillp::lend_target_bytes(d, tokens, floor_b, tp_extra, short_lend);
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
 // When need_bytes > 0 and segmented VMM lending is active, unmap only enough tail segments for the prompt
 // workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise.
 void Session::lend_tiers(uint64_t need_bytes) {
+    m_.prompt_tier_lent() = true;
     std::string te;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -404,7 +425,11 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         prefill_.reset();
     }
     short_prompt_ = false;
-    if (owns_shared) {
+    m_.keep_prompt_open() = false;
+    m_.prompt_tier_lent() = false;
+    if (owns_shared || m_.shared_prefill()) {
+        if (void* holder = m_.short_prompt_holder(); holder && holder != this)
+            static_cast<Session*>(holder)->detach_short_prompt();
         if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
         m_.clear_shared_prefill();
     }
@@ -434,7 +459,7 @@ void Session::open_prompt_path(int n_tokens) {
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t || prefill_) return;
-    short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
+    short_prompt_ = !m_.prompt_tier_lent() && n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
     if (short_prompt_) return;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -476,16 +501,50 @@ void Session::release_short_prompt() {
     if (void* holder = m_.short_prompt_holder(); holder && holder != this)
         static_cast<Session*>(holder)->detach_short_prompt();
     detach_short_prompt();
+    if (prefill_) {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            cudaStreamSynchronize(stream_on(c));
+        }
+        prefill_->detach();
+        prefill_.reset();
+    }
     m_.clear_shared_prefill();
 }
 
-// A short read's workspaces stay for the next one: the tier planned for them.
-void Session::close_prompt_path(bool reset_prompt) {
+// Releases any lent prompt workspace kept open across queued admissions and reclaims GPU expert slots.
+void Session::reclaim_lent_prompt() {
+    if (!m_.prompt_tier_lent()) return;
+    m_.keep_prompt_open() = false;
+    m_.prompt_tier_lent() = false;
+    if (void* holder = m_.short_prompt_holder(); holder && holder != this)
+        static_cast<Session*>(holder)->detach_short_prompt();
+    detach_short_prompt();
+    m_.clear_shared_prefill();
+    std::string e;
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        core::ExpertTier* tc = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+        if (!tc) continue;
+        tc->release_peer_reduce();
+        if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        tc->grow_start();
+    }
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (core::ExpertTier* tc = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) tc->grow_finish();
+    }
+}
+
+// A short read's workspaces stay for the next one: the tier planned for them. When `keep_open` is true and
+// another prompt admission follows back-to-back, detach and keep the shared workspace + lent tier across the
+// handoff so GPU-0 experts are reclaimed once at burst end instead of thrashed between queued prompts.
+void Session::close_prompt_path(bool reset_prompt, bool keep_open) {
     if (reset_prompt) in_prompt_ = false;
     std::string e;
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;
-    if (short_prompt_) {
+    if (short_prompt_ && !m_.prompt_tier_lent()) {
         if (prefill_) prefill_->close_split_shares();
         for (int c = 0; c < nc_; ++c) {
             if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->release_peer_reduce();
@@ -496,6 +555,17 @@ void Session::close_prompt_path(bool reset_prompt) {
         core::OnDevice here(cs_[(size_t) c].dev);
         cudaStreamSynchronize(stream_on(c));
     }
+    if (keep_open && prefill_ && prefillp::attn_batch_cacheable(prefill_->capacity())) {
+        m_.shared_prefill() = prefill_;   // keep shared AttnBatch and TpAttn prefill alive across detach
+        prefill_->detach();
+        prefill_.reset();
+        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->release_peer_reduce();
+        }
+        return;
+    }
     const bool owns_shared = m_.short_prompt_holder() == this || (prefill_ && prefill_ == m_.shared_prefill());
     if (prefill_) {
         prefill_->detach();
@@ -505,6 +575,7 @@ void Session::close_prompt_path(bool reset_prompt) {
         if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
         m_.clear_shared_prefill();
     }
+    m_.prompt_tier_lent() = false;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
