@@ -24,7 +24,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, s.max_window());
+        const int fw = s.prompt_fold_window();
+        int width = fw > 1 ? fw : s.max_window();
+        if (s.batch_rows() > 0) width = std::min(width, s.batch_rows());
+        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, width);
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;

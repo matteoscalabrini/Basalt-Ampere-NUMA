@@ -45,6 +45,16 @@ constexpr int64_t kWindow = 16;
 
 struct YieldSession final : basalt::model::ModelSession {
     int grid = 128;
+    int fold_win = 1;
+    int64_t fold_max = 128;
+    int max_win = 1;
+    int batch_cap = 16;
+    bool measured = false;
+    std::pair<int, int> routed{0, 0};
+    int batch_calls = 0;
+    int mixed_batch_calls = 0;
+    int max_batch_rows_seen = 0;
+    int max_reading_rows_seen = 0;
     bool leaves_rows = true;
     int64_t whole_from = 0;
     int64_t pos_held = 0;
@@ -60,7 +70,35 @@ struct YieldSession final : basalt::model::ModelSession {
     int prefill_window_rows() const override { return grid; }
     int prefill_alone_rows() const override { return grid; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
-    int batch_rows() const override { return 16; }
+    int batch_rows() const override { return batch_cap; }
+    int max_window() const override { return max_win; }
+    int prompt_fold_window() const override { return fold_win; }
+    int64_t prompt_fold_max_rows() const override { return fold_max; }
+    bool measured_rounds() const override { return measured; }
+    std::pair<int, int> routed_experts() const override { return routed; }
+    basalt::model::Result decode_batch(basalt::model::ModelSession* const* ss,
+                                       const basalt::model::DecodeRequest* reqs, int n) override {
+        ++batch_calls;
+        int sum = 0;
+        bool saw_read = false, saw_dec = false;
+        for (int i = 0; i < n; ++i) {
+            sum += reqs[i].n_tokens;
+            const bool reading = reqs[i].row_tokens == nullptr && reqs[i].n_tokens > 1;
+            if (reading) {
+                saw_read = true;
+                max_reading_rows_seen = std::max(max_reading_rows_seen, reqs[i].n_tokens);
+                if (reqs[i].next_token == nullptr)
+                    return {basalt::model::Status::Error, "reading segment missing next_token"};
+            } else {
+                saw_dec = true;
+            }
+            if (auto r = ss[i]->decode_window(reqs[i]); !r.ok()) return r;
+        }
+        max_batch_rows_seen = std::max(max_batch_rows_seen, sum);
+        if (sum > batch_cap) return {basalt::model::Status::Error, "batch_rows exceeded"};
+        if (saw_read && saw_dec) ++mixed_batch_calls;
+        return {};
+    }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
 
     bool can_resume(int64_t pos, int64_t stop) const override {
@@ -464,6 +502,77 @@ int main() {
         CHECK(s.whole_from == 495 && !s.can_resume(128, 300));
         s.kv_trim(0);
         CHECK(s.whole_from == 0 && s.can_resume(0, 10));
+    }
+
+    // 5. prompt_fold_max_rows() and mixed prefill-in-decode-batch folding (w.reading + DraftCost packing).
+    {
+        // Default prompt_fold_max_rows() == 128: a 256-tok prompt with fold_win=16 is NOT folded.
+        Harness h(2, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->fold_win = 16;
+            s->max_win = 6;
+            s->batch_cap = 32;
+            CHECK(s->basalt::model::ModelSession::prompt_fold_max_rows() == 128);
+        }
+        h.admit_handle(0, h.hold(std::vector<int32_t>(257, 11)), false, 4);
+        CHECK(!h.sessions[0]->chunks.empty());
+        CHECK(h.rt->bs[0].pend.empty());
+        h.finish_slots();
+    }
+    {
+        // With prompt_fold_max_rows() == 384 and fold_win == 16 (while max_window == 6, batch_rows == 32):
+        // 256-tok prompt folds into BSlot::pend and rides inside mixed decode_batch windows alongside
+        // 3 active decoding slots without exceeding batch_rows; 385-tok prompt stays on prefill_chunk.
+        Harness h(4, 4096);
+        h.opts.turn_token = -1;
+        for (auto* s : h.sessions) {
+            s->fold_win = 16;
+            s->fold_max = 384;
+            s->max_win = 6;
+            s->batch_cap = 32;
+            s->measured = true;
+            s->routed = {384, 8};
+        }
+        // Start 3 active decoding slots (prompts > 384 so they start decoding immediately via prefill).
+        for (int b = 0; b < 3; ++b) {
+            h.admit_handle(b, h.hold(std::vector<int32_t>(400, 10 + b)), false, 64);
+            CHECK(!h.sessions[(size_t) b]->chunks.empty());
+            CHECK(h.rt->bs[(size_t) b].active && h.rt->bs[(size_t) b].pend.empty());
+            // Give each decoding slot full speculative drafts to exercise DraftCost row budgeting.
+            h.rt->bs[(size_t) b].n_dr = 5;
+            for (int k = 0; k < 5; ++k) {
+                h.rt->bs[(size_t) b].dr[k] = kGenTok;
+                h.rt->bs[(size_t) b].dprob[k] = 0.99f;
+            }
+        }
+        // Admit slot 3 with a 256-tok prompt (n = 257): must fold into pend with 0 prefill_chunk calls.
+        h.admit_handle(3, h.hold(std::vector<int32_t>(257, 25)), false, 4);
+        CHECK(h.sessions[3]->chunks.empty());
+        CHECK(h.rt->bs[3].active && h.rt->bs[3].pend.size() == 256 && h.rt->bs[3].pend_check == 256);
+        // Run one mixed batch round: all 4 slots must fit in one batch (<= 32 rows) with slot 3 reading 16 rows.
+        h.sessions[0]->batch_calls = 0;
+        h.sessions[0]->mixed_batch_calls = 0;
+        h.sessions[0]->max_batch_rows_seen = 0;
+        h.sessions[0]->max_reading_rows_seen = 0;
+        CHECK(h.rt->next_batch_window());
+        CHECK(h.sessions[0]->batch_calls == 1);
+        CHECK(h.sessions[0]->mixed_batch_calls == 1);
+        CHECK(h.sessions[0]->max_batch_rows_seen <= 32);
+        CHECK(h.sessions[0]->max_reading_rows_seen == 16);
+        CHECK(h.rt->bs[3].pend.size() == 240 && h.rt->bs[3].p == 16);
+        // Finish all 4 slots; verify slot 3 saves its turn checkpoint at 256 and produces its reply.
+        h.finish_slots(128);
+        bool saw_cp_256 = false;
+        for (const auto& ck : h.rt->bs[3].checks)
+            if (ck.ids.size() == 256) saw_cp_256 = true;
+        CHECK(saw_cp_256);
+        // Boundary check: 385-tok delta (n = 386) exceeds fold_max=384 and uses prefill_chunk.
+        h.sessions[3]->chunks.clear();
+        h.admit_handle(3, h.hold(std::vector<int32_t>(386, 29)), false, 4);
+        CHECK(!h.sessions[3]->chunks.empty());
+        CHECK(h.rt->bs[3].pend.empty());
+        h.finish_slots(64);
     }
 
     if (g_fail) {

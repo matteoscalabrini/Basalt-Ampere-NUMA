@@ -260,9 +260,19 @@ bool Runtime::batch_round() {
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
             bool any_sampled = false;
+            int reading_extra = 0;
             for (int i = 0; i < n_local; ++i) {
                 const int b = slots_in[(size_t) i];
                 const BSlot& sl = bs[(size_t) b];
+                if (!sl.pend.empty()) {
+                    const basalt::model::ModelSession& ss = slot_session(b);
+                    const int fw = ss.prompt_fold_window();
+                    int width = fw > 1 ? fw : ss.max_window();
+                    if (ss.batch_rows() > 0) width = std::min(width, ss.batch_rows());
+                    const int forced = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, width);
+                    if (forced > 1) reading_extra += forced - 1;
+                    continue;
+                }
                 const auto& sp = slot_sampling[(size_t) b];
                 const bool sampled = !(sp.greedy || sp.temperature <= 0.0f);
                 if (sampled) any_sampled = true;
@@ -287,7 +297,8 @@ bool Runtime::batch_round() {
                     }
                 }
             }
-            const std::vector<int> share = dcost.shares(joint, most, cap, any_sampled);
+            const int draft_cap = std::max(n_local, cap - reading_extra);
+            const std::vector<int> share = dcost.shares(joint, most, draft_cap, any_sampled);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
