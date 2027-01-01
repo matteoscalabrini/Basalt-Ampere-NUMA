@@ -488,11 +488,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.vram_reserve_mib = reserve_mib_;   // the floor the tier's copies never grow into
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
-    // On Mistral 5 Flash multi-GPU, leave 992 MiB per peer card post-pin (pinned RAM page tables are reserved
-    // separately before peer sizing) so peers keep full ring=6 parallel prefill buffers beside their slots.
+    // On Mistral 5 Flash multi-GPU, leave 1080 MiB per peer card post-pin (pinned RAM page tables are reserved
+    // separately before peer sizing) so 4096-row prefill keeps full ring=6 peer buffers beside the slots.
     if (g.n_embd == 5632 && req.gpus.cards.size() > 1 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
-        s.peer_reserve_mib < 992) {
-        s.peer_reserve_mib = 992;
+        s.peer_reserve_mib < 1080) {
+        s.peer_reserve_mib = 1080;
     }
     const char* ps_env = std::getenv("BASALT_PEER_SPLIT");
     s.peer_split = (!ps_env || ps_env[0] != '0') && req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
