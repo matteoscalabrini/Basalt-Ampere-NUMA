@@ -236,17 +236,16 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     if (segs_.empty() || state == -1) {
         attend(c, 0, rows, keys);
     } else {
-        // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
-        // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
+        // Batch short segments into shared indexer score/select launches; skip completely when every segment <= top_k.
+        IdxSeg index[kBatchCap];
+        int count = 0;
         int64_t most = 1;
         for (const Seg& sg : segs_) {
-            const SdsaCache& sc = seg_cache(sg, state);
-            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
-                       sc, sg.keys, w.scores, sg.keys, stream_);
-            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
-                     stream_);
+            index[count++] = {&seg_cache(sg, state), sg.row0, sg.rows, sg.keys};
             most = std::max(most, sg.keys);
         }
+        if (!keys_only)
+            idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         const SdsaCache& c0 = seg_cache(segs_[0], state);
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
                          m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);

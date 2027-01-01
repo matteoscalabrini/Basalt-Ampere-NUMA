@@ -14,6 +14,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -768,6 +769,7 @@ void run_microbenches(cudaStream_t st) {
         cudaFree(p);
 }
 
+#include "sdsa_parity_segs.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -780,8 +782,7 @@ int main(int argc, char** argv) {
     test_idx_scores_parity(st, 4);
     test_idx_scores_parity(st, 8);
     test_idx_scores_depth(st, do_bench);
-    test_idx_topk_parity(st);
-    test_idx_topk_mixed_depth(st);
+    test_idx_selection(st, do_bench);
     test_attend_and_q8_parity(st, 16);
     test_attend_and_q8_parity(st, 32);
     if (do_bench) {

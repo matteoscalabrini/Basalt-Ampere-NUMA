@@ -355,11 +355,10 @@ template <int kIdxHeads>
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
-                                        int64_t ld) {
+                                        int64_t ld, int r0, int64_t key0) {
     static_assert(kIdxHeads == 4 || kIdxHeads == 8, "idx_scores supports 4 or 8 indexer heads");
     constexpr int kDecScoreRows = 16 / kIdxHeads;
-    const int r0 = blockIdx.y * kDecScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     __shared__ int64_t s_n;
     if (threadIdx.x == 0) {
         int64_t n = 0;
@@ -462,7 +461,8 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
-    idx_scores_decode_stage<kIdxHeads>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_decode_stage<kIdxHeads>(qf, qw, pos, rows, top_k, idx, cs, scores, ld,
+                                       blockIdx.y * (16 / kIdxHeads), (int64_t) blockIdx.x * kDecScoreKeys);
 }
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
@@ -806,6 +806,8 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
     }
     check("idx_topk");
 }
+
+#include "sdsa_segs.cuh"
 
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     (void) heads;
