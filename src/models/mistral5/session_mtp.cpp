@@ -10,6 +10,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -39,6 +40,85 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     return check(err);
 }
 
+// A draft_batch settles its slots one after the other: each slot's MTP rows join one call instead of ~10 small kernels
+// each. States are copied into b.dr.cat immediately, before settle overwrites h_last_.
+bool Session::history_queue(int64_t pos0, int rows, const int32_t* next, const float* h) {
+    BatchScratch& b = m_.batch();
+    BatchScratch::History& q = b.hist;
+    if (!q.on || rows <= 0 || q.rows + rows > q.cap || (int) q.items.size() >= bk::kWindowSegsMax) return false;
+    const size_t E = (size_t) g_.n_embd;
+    float* dst = b.dr.cat + (size_t) q.rows * E;
+    cudaMemcpyAsync(dst, h, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    for (int i = 0; i < rows; ++i) {
+        q.tok.push_back(next[i]);
+        q.pos.push_back((int32_t) (pos0 + i));
+    }
+    q.items.push_back({this, q.rows, rows});
+    q.rows += rows;
+    return true;
+}
+
+// Atomic queue for [h_last_, tap_[0..rows1)] as one contiguous segment in b.dr.cat.
+bool Session::history_queue_pair(int64_t pos0, int32_t next0, const float* h0, int rows1, const int32_t* next1,
+                                 const float* h1) {
+    BatchScratch& b = m_.batch();
+    BatchScratch::History& q = b.hist;
+    const int total = 1 + std::max(0, rows1);
+    if (!q.on || q.rows + total > q.cap || (int) q.items.size() >= bk::kWindowSegsMax) return false;
+    const size_t E = (size_t) g_.n_embd;
+    float* dst = b.dr.cat + (size_t) q.rows * E;
+    cudaMemcpyAsync(dst, h0, E * 4, cudaMemcpyDeviceToDevice, stream_);
+    if (rows1 > 0) cudaMemcpyAsync(dst + E, h1, (size_t) rows1 * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    q.tok.push_back(next0);
+    q.pos.push_back((int32_t) pos0);
+    for (int i = 0; i < rows1; ++i) {
+        q.tok.push_back(next1[i]);
+        q.pos.push_back((int32_t) (pos0 + 1 + i));
+    }
+    q.items.push_back({this, q.rows, total});
+    q.rows += total;
+    return true;
+}
+
+// Flush queued slots' MTP cache rows in one batched pass, each segment's keys into its own session's cache.
+bool Session::history_flush(std::string& err) {
+    BatchScratch& b = m_.batch();
+    BatchScratch::History& q = b.hist;
+    if (q.items.empty()) return true;
+    const MtpWeights& mt = *m_.mtp();
+    Work& w = b.w;
+    const int E = g_.n_embd, rows = q.rows;
+    const int slot = (int) (b.stage_n++ % kStage);
+    core::window_sync::host_sync(b.stage_ev[slot]);
+    int32_t* io = b.io_h + batch_io_slot_offset(slot, w.R);
+    std::fill(io, io + (size_t) kHistoryIoPlanes * w.R, 0);
+    std::copy(q.tok.begin(), q.tok.end(), io);
+    std::copy(q.pos.begin(), q.pos.end(), io + w.R);
+    cudaMemcpyAsync(w.io, io, (size_t) kHistoryIoPlanes * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    segs_.clear();
+    for (const BatchScratch::History::Item& it : q.items)
+        segs_.push_back({it.s, it.row0, it.rows, (int64_t) q.pos[(size_t) it.row0], 1});
+    stage_row_kv(slot, true);
+    cudaEventRecord(b.stage_ev[slot], stream_);
+    try {
+        embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
+        mtp_concat(w.xr, b.dr.cat, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, stream_);
+        mx8(w, mt.eh, w.proj, rows, w.xf);
+        bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, stream_);
+        sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, rows, w.io + w.R, true, false, kMtpState);
+    } catch (const std::exception& e) {
+        segs_.clear();
+        q.items.clear(), q.tok.clear(), q.pos.clear();
+        q.rows = 0;
+        err = e.what();
+        return false;
+    }
+    segs_.clear();
+    q.items.clear(), q.tok.clear(), q.pos.clear();
+    q.rows = 0;
+    return check(err);
+}
+
 // The chain of `n` drafts of `rows` slots, a row each (the segments segs_ name, launches only), on the batch window's scratch:
 // draft_chain's steps on the window kernels, each slot's attention on its own MTP cache.
 void Session::draft_rows(int rows, int n, int64_t keys) {
@@ -57,13 +137,44 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         embed_rows(m_.embedding(), tok, rows, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
-        if (mt.moe.norm) bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
-        bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
-        sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
-        add(b.dr.x, w.upd, b.dr.res, (int64_t) rows * E, stream_);
-        bk::rms_norm_rows(b.dr.res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
-        shared_expert(w, mt.moe, w.xf, rows, w.upd);
-        moe(w, mt.moe, mt.moe.norm ? w.xr : w.xf, rows, false, w.routed);
+        // With a peer card, route on this stream and overlap GPU-0 experts on side_ beside mixer/shared_expert to hide
+        // peer wait; on one card there is no peer wait to hide.
+        const bool fork = m_.experts()->off_card() && m_.experts()->peer();
+        const auto launch_forked = [&](const float* x_moe) {
+            moe_route(w, mt.moe, x_moe, rows, false);
+            cudaEventRecord(fork_ev_, stream_);
+            cudaStreamWaitEvent(side_, fork_ev_, 0);
+            std::swap(stream_, side_);
+            {
+                const bk::PdlScope pdl(true, true);
+                decode_own(w, mt.moe, rows);
+            }
+            std::swap(stream_, side_);
+            cudaEventRecord(join_ev_, side_);
+        };
+        if (mt.moe.norm) {
+            bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
+            if (fork) launch_forked(w.xr);
+            bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
+            sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
+            add(b.dr.x, w.upd, b.dr.res, (int64_t) rows * E, stream_);
+            bk::rms_norm_rows(b.dr.res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
+            shared_expert(w, mt.moe, w.xf, rows, w.upd);
+        } else {
+            // Post-attention MTP MoE (Mistral 5 Flash): routed and shared experts both read ffn_norm(res).
+            bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
+            sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
+            add(b.dr.x, w.upd, b.dr.res, (int64_t) rows * E, stream_);
+            bk::rms_norm_rows(b.dr.res, mt.ffn_norm, rows, E, eps, w.xf, stream_);
+            if (fork) launch_forked(w.xf);
+            shared_expert(w, mt.moe, w.xf, rows, w.upd);
+        }
+        if (fork) {
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            moe_finish(w, mt.moe, rows, false, w.routed);
+        } else {
+            moe(w, mt.moe, mt.moe.norm ? w.xr : w.xf, rows, false, w.routed);
+        }
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
@@ -96,15 +207,45 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     std::vector<Session*> on;
     std::vector<int> at;   // the peers' indices
     int most = 0;
-    for (int i = 0; i < count; ++i) {
-        Session* s = static_cast<Session*>(peers[i]);
-        int k = n[i];
-        if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) return r;
-        if (k == 0) continue;
-        m_.draft_ctx(nullptr, 0, anchors[i], stream_);
-        s->ds_.pending = k;
-        on.push_back(s), at.push_back(i);
-        most = std::max(most, k);
+    {
+        struct Collect {
+            BatchScratch::History& q;
+            Collect(BatchScratch::History& h, int cap) : q(h) {
+                q.on = true, q.cap = cap;
+                q.items.clear(), q.tok.clear(), q.pos.clear();
+                q.rows = 0;
+            }
+            ~Collect() {
+                q.on = false;
+                q.items.clear(), q.tok.clear(), q.pos.clear();
+                q.rows = 0;
+            }
+        } collect(b.hist, std::min(kHistoryRows, b.w.R));
+        const model::Result r = collect_draft_batch<model::Result>(
+            count,
+            [&](int i) -> model::Result {
+                Session* s = static_cast<Session*>(peers[i]);
+                int k = n[i];
+                if (model::Result dr = s->draft_ready(pos[i], k); !dr.ok()) return dr;
+                if (k == 0) return {};
+                m_.draft_ctx(nullptr, 0, anchors[i], stream_);
+                on.push_back(s), at.push_back(i);
+                s->ds_.pending = k;
+                most = std::max(most, k);
+                return {};
+            },
+            [&](std::string& herr) {
+                b.hist.on = false;
+                return history_flush(herr);
+            },
+            [&] {
+                for (Session* s : on) s->ds_.pending = 0;
+                on.clear(), at.clear();
+            },
+            [](const std::string& herr) {
+                return model::Result{model::Status::Error, "mistral5: the drafter: " + herr};
+            });
+        if (!r.ok()) return r;
     }
     // a row of fewer drafts runs the chain's later steps too, its keys at positions its cells must back
     for (size_t r = 0; r < on.size();) {

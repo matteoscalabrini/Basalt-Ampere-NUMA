@@ -61,7 +61,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     key.push_back(any_head_ ? 1u : 0u);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
-    int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
+    int32_t* io = b.io_h + batch_io_slot_offset(slot, b.w.R);
     std::fill(io, io + 2 * b.w.R, 0);
     std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);

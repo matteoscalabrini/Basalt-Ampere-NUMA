@@ -264,7 +264,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
             err = "cannot create an event";
             return false;
         }
-    if (cudaHostAlloc((void**) &b.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &b.io_h, batch_io_slot_offset(kStage, rows) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
         b.io_h = nullptr;
         err = "cannot pin the batch window's staging";
         return false;
@@ -441,10 +441,13 @@ bool Session::settle(int64_t pos, std::string& err) {
             for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
             const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
             if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
-                cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
-                if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-            } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
+                if (!history_queue_pair(from, next[0], h_last_, (int) (to - from - 1), next.data() + 1, tap_)) {
+                    cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
+                    if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
+                }
+            } else if (!history_queue(from, (int) (to - from), next.data(), h) &&
+                       !mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
                 return false;
             }
         }
