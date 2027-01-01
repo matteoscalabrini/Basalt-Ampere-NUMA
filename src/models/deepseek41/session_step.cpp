@@ -235,7 +235,11 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
             if (g) cudaGraphDestroy(g);
             return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
         }
-        const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+        const unsigned long long flags =
+            ctxp::graph_use_node_priority(true, T, m_.tiers().reproducible)
+                ? (unsigned long long) cudaGraphInstantiateFlagUseNodePriority
+                : 0ULL;
+        const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, flags);
         cudaGraphDestroy(g);
         if (ci == cudaErrorMemoryAllocation) {
             (void) cudaGetLastError();

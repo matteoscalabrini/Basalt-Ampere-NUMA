@@ -144,6 +144,11 @@ int main() {
     p = plan_context_f(kNative, kNative, 4 * GiB, ratios);
     CHECK(p.error.empty() && p.note.empty());
 
+    CHECK(graph_use_node_priority(true, 1, false));
+    CHECK(!graph_use_node_priority(true, 2, false) && !graph_use_node_priority(true, 8, false));
+    CHECK(!graph_use_node_priority(true, 1, true) && !graph_use_node_priority(true, 8, true));
+    CHECK(!graph_use_node_priority(false, 1, false) && !graph_use_node_priority(false, 8, false));
+
     if (g_fail == 0) std::printf("context_policy_test: ok\n");
     return g_fail ? 1 : 0;
 }

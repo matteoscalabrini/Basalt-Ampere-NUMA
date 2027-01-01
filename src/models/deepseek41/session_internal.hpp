@@ -313,7 +313,7 @@ private:
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     // Falls back gracefully to direct stream execution if graph instantiation hits OOM.
     template <class F>
-    bool run_graph(cudaGraphExec_t& exec, int T, F&& body) {
+    bool run_graph(cudaGraphExec_t& exec, int T, bool use_node_priority, F&& body) {
         if (!exec) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
@@ -324,7 +324,9 @@ private:
                 if (g) cudaGraphDestroy(g);
                 return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
             }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+            const unsigned long long flags =
+                use_node_priority ? (unsigned long long) cudaGraphInstantiateFlagUseNodePriority : 0ULL;
+            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, flags);
             cudaGraphDestroy(g);
             if (ci == cudaErrorMemoryAllocation) {
                 (void) cudaGetLastError();
@@ -345,7 +347,9 @@ private:
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     bool run_tail(int il, int64_t pos, int T = 1) {
         if (skip_graph(T)) return enqueue_tail(il, pos, stream_, T);
-        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], T, [&]() { return enqueue_tail(il, pos, stream_, T); });
+        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], T,
+                         ctxp::graph_use_node_priority(false, T, m_.tiers().reproducible),
+                         [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
