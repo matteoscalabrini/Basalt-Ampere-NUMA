@@ -289,6 +289,7 @@ private:
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
+    std::set<uint64_t> ds_nocapture_; // drafter shapes whose graph found no device memory: they run direct
     float* logits_ = nullptr;                // [kRows][V]
     float* batch_logits_ = nullptr;          // points into batch().logits while batch_logits_gen_ matches the current round
     uint64_t batch_logits_gen_ = 0;
