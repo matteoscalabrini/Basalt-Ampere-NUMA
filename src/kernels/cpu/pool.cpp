@@ -709,6 +709,26 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
     const int fd_nrep = numa_fd_nrep_;
     const int fd_my_rep = numa_fd_rep_of_[g];
     const size_t fd_m_off = numa_fd_m_off_;
+    auto sparse_ff_row = [&](int e, int t) -> const float* {
+        if (use_fast_down) {
+            return reinterpret_cast<const float*>(numa_fd_rep_[fd_my_rep]) +
+                   ((size_t) e * (size_t) numa_max_nt_ + (size_t) t) * numa_ff_stride_;
+        }
+        return ff_row(e, t);
+    };
+    auto publish_sparse_ff = [&](int e) {
+        if (!use_fast_down) return;
+        const ExpertJobMulti& jx = mjobs_[e];
+        const size_t bytes = (size_t) g_ff * sizeof(float);
+        for (int t = 0; t < jx.nt; ++t) {
+            const float* src = ff_slice(e, t);
+            const size_t dst_off = ((size_t) e * (size_t) numa_max_nt_ + (size_t) t) * numa_ff_stride_ + (size_t) g_ff_r0;
+            for (int rep = 0; rep < fd_nrep; ++rep) {
+                float* dst = reinterpret_cast<float*>(numa_fd_rep_[rep]) + dst_off;
+                std::memcpy(dst, src, bytes);
+            }
+        }
+    };
     auto quant_node_expert = [&](int e) {
         const ExpertJobMulti& jx = mjobs_[e];
         if (use_fast_down && jx.nt >= 3) {
@@ -774,6 +794,7 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
         }
     };
 
+    const bool sparse_down = numa_sparse_down_;
     if (numa_host_assist_ && g == numa_host_group_) {
         const int gu_ch = numa_h_gu_chunk_;
         const int gu_per = g_ff / gu_ch;
@@ -800,11 +821,16 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
             run_gu(j, ff_off, r0, r0 + gu_ch);
             if (pipe) {
                 if (numa_gu_exp_left_[g].gu_left[e].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    quant_node_expert(e);
+                    if (sparse_down) publish_sparse_ff(e);
+                    else quant_node_expert(e);
                     numa_exp_ready_[e].v.fetch_add(1, std::memory_order_acq_rel);
                 }
             } else if (numa_h_gu_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == gu_tot) {
-                for (int ex = 0; ex < n_exp; ++ex) quant_node_expert(ex);
+                if (sparse_down) {
+                    for (int ex = 0; ex < n_exp; ++ex) publish_sparse_ff(ex);
+                } else {
+                    for (int ex = 0; ex < n_exp; ++ex) quant_node_expert(ex);
+                }
                 numa_nodes_ready_.fetch_add(1, std::memory_order_acq_rel);
             }
         }
@@ -822,26 +848,37 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
             const int r0 = (ci % d_per) * d_ch;
             const ExpertJobMulti& j = mjobs_[e];
             if (pipe && numa_exp_ready_[e].v.load(std::memory_order_acquire) < G) {
-                if (j.numa_dirty == nullptr) {
+                if (!sparse_down && j.numa_dirty == nullptr) {
                     prefetch_numa_down_until_ready(e, G, j.numa_blobs[g] + down_off_s + (size_t) r0 * f.d_row,
                                                    (size_t) d_ch * f.d_row);
                 }
                 while (numa_exp_ready_[e].v.load(std::memory_order_acquire) < G)
                     basalt::platform::cpu_relax();
             }
-            if (j.numa_dirty != nullptr) {
-                const size_t d_row_off = (size_t) (g_d_r0 + r0) * f.d_row;
-                const size_t n_d_b = (size_t) d_ch * f.d_row;
-                uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
-                std::memcpy(dst + (size_t) r0 * f.d_row, j.blob + f.down_off + d_row_off, n_d_b);
+            if (sparse_down) {
+                const float* ffp[kJobMaxT];
+                float* out_off[kJobMaxT];
+                for (int t = 0; t < j.nt; ++t) {
+                    ffp[t] = sparse_ff_row(e, t);
+                    out_off[t] = j.out[t] + g_d_r0;
+                }
+                mxfp4_256_sparse_down_rows(j.numa_blobs[g] + down_off_s, g_d, (int) f.n_ff, ffp, j.nt, out_off,
+                                           r0, r0 + d_ch);
+            } else {
+                if (j.numa_dirty != nullptr) {
+                    const size_t d_row_off = (size_t) (g_d_r0 + r0) * f.d_row;
+                    const size_t n_d_b = (size_t) d_ch * f.d_row;
+                    uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
+                    std::memcpy(dst + (size_t) r0 * f.d_row, j.blob + f.down_off + d_row_off, n_d_b);
+                }
+                const void* hqp[kJobMaxT];
+                float* out_off[kJobMaxT];
+                for (int t = 0; t < j.nt; ++t) {
+                    hqp[t] = hq_row(e, t);
+                    out_off[t] = j.out[t] + g_d_r0;
+                }
+                run_down(e, j, hqp, out_off, r0, r0 + d_ch);
             }
-            const void* hqp[kJobMaxT];
-            float* out_off[kJobMaxT];
-            for (int t = 0; t < j.nt; ++t) {
-                hqp[t] = hq_row(e, t);
-                out_off[t] = j.out[t] + g_d_r0;
-            }
-            run_down(e, j, hqp, out_off, r0, r0 + d_ch);
         }
         if (id >= 0 && numa_done_left_[g].v.fetch_sub(1, std::memory_order_acq_rel) == 1)
             done_.fetch_add((uint32_t) numa_gsize_arr_[g], std::memory_order_release);
@@ -852,8 +889,6 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
     const int gs = numa_gsize_[(size_t) id];
     const int w_r0 = (g_ff * lid) / gs;
     const int w_r1 = (g_ff * (lid + 1)) / gs;
-
-    const bool sparse_down = numa_sparse_down_;
 
     for (int e = 0; e < n_exp; ++e) {
         const ExpertJobMulti& j = mjobs_[e];
@@ -871,15 +906,16 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
         float* ff_off[kJobMaxT];
         for (int t = 0; t < j.nt; ++t) ff_off[t] = ff_slice(e, t);
         run_gu(j, ff_off, w_r0, w_r1);
-        if (pipe && !sparse_down) {
+        if (pipe) {
             if (numa_gu_exp_left_[g].gu_left[e].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                quant_node_expert(e);
+                if (sparse_down) publish_sparse_ff(e);
+                else quant_node_expert(e);
                 numa_exp_ready_[e].v.fetch_add(1, std::memory_order_acq_rel);
             }
         }
     }
 
-    if (!pipe || sparse_down) {
+    if (!pipe) {
         if (numa_gu_left_[g].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             if (sparse_down) {
                 // Skip Q8_0 quantization of h (sparse W_down consumes FP32 sb.ff directly) and resync any dirty
@@ -888,6 +924,7 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                 const size_t src_off = f.down_off + (size_t) g_d_r0 * f.d_row;
                 for (int e = 0; e < n_exp; ++e) {
                     const ExpertJobMulti& j = mjobs_[e];
+                    publish_sparse_ff(e);
                     if (j.numa_dirty != nullptr) {
                         uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
                         std::memcpy(dst, j.blob + src_off, down_b);
@@ -904,9 +941,11 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
     }
 
     if (sparse_down) {
-        // Partition all (expert, 64-row chunk) pairs across the node's workers, coalescing contiguous chunks of
-        // the same expert so active_groups() runs once per expert slice.
-        const int n_chunks = g_d / 64;
+        // Adapt sparse chunk granularity (64 -> 32 -> 16 rows) so small-n batches (e.g. Mistral-5 g_d=192 at n=1..4)
+        // engage all node workers without leaving cores idle, while coalescing contiguous chunks per expert.
+        const int s_gran = (n_exp * (g_d / 64) >= gs * 2) ? 64
+                           : ((n_exp * (g_d / 32) >= gs) ? 32 : 16);
+        const int n_chunks = g_d / s_gran;
         const int total_chunks = n_exp * n_chunks;
         const int c0 = (total_chunks * lid) / gs;
         const int c1 = (total_chunks * (lid + 1)) / gs;
@@ -916,15 +955,18 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
             const int ch_beg = ci % n_chunks;
             const int ch_end = (std::min)(n_chunks, ch_beg + (c1 - ci));
             const ExpertJobMulti& j = mjobs_[e];
-            SplitBufMulti& sb = split_multi_[(size_t) e];
-            const float* ffp[MAXT];
-            float* out_off[MAXT];
+            if (pipe) {
+                while (numa_exp_ready_[e].v.load(std::memory_order_acquire) < G)
+                    basalt::platform::cpu_relax();
+            }
+            const float* ffp[kJobMaxT];
+            float* out_off[kJobMaxT];
             for (int t = 0; t < j.nt; ++t) {
-                ffp[t] = sb.ff[t];
+                ffp[t] = sparse_ff_row(e, t);
                 out_off[t] = j.out[t] + g_d_r0;
             }
             mxfp4_256_sparse_down_rows(j.numa_blobs[g] + down_off_s, g_d, (int) f.n_ff, ffp, j.nt, out_off,
-                                       ch_beg * 64, ch_end * 64);
+                                       ch_beg * s_gran, ch_end * s_gran);
             ci += (ch_end - ch_beg);
         }
     } else {
@@ -1527,9 +1569,9 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
         }
         if (jobs[i].nt > max_nt) max_nt = jobs[i].nt;
     }
-    // Sparse column-major W_down shards are only valid for gateless MXFP4 with nt <= MAXT; never read them as dense.
+    // Sparse column-major W_down shards are only valid for gateless MXFP4; never read them as dense.
     if (sparse_down) {
-        if (max_nt > MAXT || !(f.relu2_cap > 0.f) || !cpu_avx2_ok() || !mxfp4_sparse_down_fits(g_d, (int) f.n_ff)) {
+        if (!(f.relu2_cap > 0.f) || !cpu_avx2_ok() || !mxfp4_sparse_down_fits(g_d, (int) f.n_ff)) {
             return false;
         }
     }
@@ -1559,7 +1601,7 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
     }();
     const bool use_wide = (max_nt > MAXT);
     bool use_local_ff = false;
-    if (!sparse_down) {
+    {
         const size_t lff_stride = ((size_t) g_ff + 15u) & ~(size_t) 15u;
         const size_t need_b = (((size_t) n * (size_t) max_nt * lff_stride * sizeof(float)) + 4095u) & ~(size_t) 4095u;
         if (numa_ff_local_bytes_ < need_b || numa_ff_local_[0] == nullptr) {
@@ -1593,19 +1635,8 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
             numa_ff_local_max_nt_ = max_nt;
         }
     }
-    bool use_fast_down = (!mxfp4_exact && !sparse_down && max_nt >= 3 && cpu_avx2_ok() &&
-                          (wide_t_on || !use_wide));
-    if (use_fast_down) {
-        // Replicate pre-packed fast W_down activations per socket half (node 0 and node G/2): eliminates both
-        // 64-core redundant prep_tokens_fast and cross-socket xGMI reads while keeping broadcast writes 4x smaller
-        // than per-node replication on 8-node NPS4.
+    auto ensure_socket_reps = [&](size_t need_b) -> bool {
         const int nrep = (numa_G_ >= 2) ? 2 : 1;
-        const int nb_ff = (int) f.n_ff / 32;
-        const int max_np = (max_nt + 7) / 8;
-        const size_t y_stride = (((size_t) max_nt * (size_t) nb_ff * 32u) + 63u) & ~(size_t) 63u;
-        const size_t m_stride = (size_t) max_np * (size_t) nb_ff;
-        const size_t m_off = (((size_t) n * y_stride) + 63u) & ~(size_t) 63u;
-        const size_t need_b = ((m_off + (size_t) n * m_stride * sizeof(Mxfp4FastBlkMeta)) + 4095u) & ~(size_t) 4095u;
         if (numa_fd_rep_bytes_ < need_b || numa_fd_nrep_ != nrep || numa_fd_rep_[0] == nullptr) {
             for (int r = 0; r < kMaxNuma; ++r) {
                 if (numa_fd_rep_[r] != nullptr) {
@@ -1632,16 +1663,43 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
                         numa_fd_rep_[r] = nullptr;
                     }
                 }
+                return false;
             }
         }
-        if (numa_fd_rep_bytes_ >= need_b && numa_fd_nrep_ == nrep && numa_fd_rep_[0] != nullptr) {
-            for (int g = 0; g < numa_G_; ++g) numa_fd_rep_of_[g] = (nrep == 2 && g >= numa_G_ / 2) ? 1 : 0;
+        for (int g = 0; g < numa_G_; ++g) numa_fd_rep_of_[g] = (nrep == 2 && g >= numa_G_ / 2) ? 1 : 0;
+        return true;
+    };
+    bool use_fast_down = (!mxfp4_exact && !sparse_down && max_nt >= 3 && cpu_avx2_ok() &&
+                          (wide_t_on || !use_wide));
+    if (use_fast_down) {
+        // Replicate pre-packed fast W_down activations per socket half (node 0 and node G/2): eliminates both
+        // 64-core redundant prep_tokens_fast and cross-socket xGMI reads while keeping broadcast writes 4x smaller
+        // than per-node replication on 8-node NPS4.
+        const int nb_ff = (int) f.n_ff / 32;
+        const int max_np = (max_nt + 7) / 8;
+        const size_t y_stride = (((size_t) max_nt * (size_t) nb_ff * 32u) + 63u) & ~(size_t) 63u;
+        const size_t m_stride = (size_t) max_np * (size_t) nb_ff;
+        const size_t m_off = (((size_t) n * y_stride) + 63u) & ~(size_t) 63u;
+        const size_t need_b = ((m_off + (size_t) n * m_stride * sizeof(Mxfp4FastBlkMeta)) + 4095u) & ~(size_t) 4095u;
+        if (ensure_socket_reps(need_b)) {
             numa_fd_nb_ = nb_ff;
             numa_fd_y_stride_ = y_stride;
             numa_fd_m_off_ = m_off;
             numa_fd_m_stride_ = m_stride;
         } else {
             use_fast_down = false;
+        }
+    } else if (sparse_down && use_local_ff) {
+        // Replicate full FP32 ff per socket half for sparse W_down: each node runs gu+relu2 locally into
+        // numa_ff_local_[g], then broadcasts its g_ff slice to 2 socket-local replicas so Socket 1 avoids xGMI reads.
+        const size_t ff_stride = ((size_t) f.n_ff + 15u) & ~(size_t) 15u;
+        const size_t need_b = (((size_t) n * (size_t) max_nt * ff_stride * sizeof(float)) + 4095u) & ~(size_t) 4095u;
+        if (ensure_socket_reps(need_b)) {
+            use_fast_down = true;   // signals drain_numa that socket-local ff replicas are active for sparse_down
+            numa_max_nt_ = max_nt;
+            numa_ff_stride_ = ff_stride;
+        } else {
+            use_local_ff = false;
         }
     }
     if (use_wide) {
@@ -1677,11 +1735,22 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
         if (rows % 8 == 0) return 8;
         return 0;
     };
+    bool any_dirty = false;
+    for (int i = 0; i < n; ++i)
+        if (jobs[i].numa_dirty != nullptr) { any_dirty = true; break; }
     const int min_chunks = (n >= 4) ? 8 : 10;
     const int gu_ch = pick_chunk(g_ff, min_chunks);
-    const int d_ch  = pick_chunk(g_d, min_chunks);
-    numa_host_assist_ = (!sparse_down && !has_dup_dirty && numa_host_group_ >= 0 && gu_ch > 0 && d_ch > 0);
-    numa_pipe_ = pipe_opt && !sparse_down;
+    int d_ch = 0;
+    if (sparse_down) {
+        // Sparse W_down requires 16-row-aligned chunks; prefer 64/32-row passes when enough chunks exist for 8 threads.
+        if (n * (g_d / 64) >= 24 && g_d % 64 == 0) d_ch = 64;
+        else if (n * (g_d / 32) >= 16 && g_d % 32 == 0) d_ch = 32;
+        else if (g_d % 16 == 0) d_ch = 16;
+    } else {
+        d_ch = pick_chunk(g_d, min_chunks);
+    }
+    numa_host_assist_ = (!(sparse_down && any_dirty) && !has_dup_dirty && numa_host_group_ >= 0 && gu_ch > 0 && d_ch > 0);
+    numa_pipe_ = pipe_opt && !(sparse_down && any_dirty);
     for (int g = 0; g < numa_G_; ++g) {
         numa_done_left_[g].v.store(numa_gsize_arr_[g], std::memory_order_relaxed);
         if (numa_pipe_) {

@@ -535,9 +535,12 @@ int main(int argc, char** argv) {
                     std::vector<std::vector<float>> got(nt, std::vector<float>(H, -999.f));
                     float* gp[T];
                     for (int t = 0; t < nt; ++t) gp[t] = got[t].data();
-                    // Split across 64-row chunks just like drain_numa does
-                    for (int r0 = 0; r0 < H; r0 += 64)
-                        cpu::mxfp4_256_sparse_down_rows(w_col.data(), H, FF, ffp, nt, gp, r0, r0 + 64);
+                    // Split across 16-row sub-chunks (as well as 32/64) to verify sub-64 alignment bit-exactness.
+                    const int step = (nt == 1 || nt == 3) ? 16 : ((nt == 2) ? 32 : 48);
+                    for (int r0 = 0; r0 < H; r0 += step) {
+                        const int r1 = std::min(H, r0 + step);
+                        cpu::mxfp4_256_sparse_down_rows(w_col.data(), H, FF, ffp, nt, gp, r0, r1);
+                    }
                     for (int t = 0; t < nt; ++t)
                         for (int r = 0; r < H; ++r) {
                             if (std::memcmp(&got[t][r], &single[t][r], 4) != 0) ++bit_diff;

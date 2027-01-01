@@ -122,11 +122,23 @@ void mxfp4_256_down_rows_fast_prepped(const uint8_t* w, size_t row_bytes, int n,
 }
 
 // Column-major sparse W_down. Keep the AVX-512 order of FP32 FMAs within a group and across its half-scales.
-// Each pass uses at most eight YMM group sums. Accumulators between groups live in L1.
+// Explicit register accumulators prevent GCC -fstack-protector-strong dead stack stores; packing active ff values
+// once per call keeps inner loops in L1D even across multi-pass sub-chunks and cross-socket NUMA activations.
 namespace {
 constexpr int kMaxGroups = kMaxN / 32;
 
-inline __m256 e8m0_half_8(const uint8_t* p) {
+struct alignas(64) SparseScratch {
+    uint32_t masks[kMaxGroups];
+    int active_cg[kMaxGroups];
+    alignas(32) float vals[kMaxN * 4];
+};
+
+SparseScratch* sparse_scratch() {
+    alignas(64) static thread_local SparseScratch buf;
+    return &buf;
+}
+
+BASALT_FORCE_INLINE __m256 e8m0_half_8(const uint8_t* p) {
     const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) p));
     const __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(1)), 23);
     const __m256i sub_m = _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e);
@@ -135,128 +147,339 @@ inline __m256 e8m0_half_8(const uint8_t* p) {
     return _mm256_castsi256_ps(_mm256_blendv_epi8(normal, sub, sub_m));
 }
 
-// The 8 int8 weights of rows [8v, 8v + 8) of a pass, as floats: from the pass's decoded bytes `wi8` (lane v of 16 bytes
-// per 128-bit register) in the order the AVX-512 rows convert them.
-inline __m256 cvt8(__m128i wi8, int half) {
-    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(half ? _mm_srli_si128(wi8, 8) : wi8));
+BASALT_FORCE_INLINE __m256 cvt8_lo(__m128i wi8) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wi8));
+}
+
+BASALT_FORCE_INLINE __m256 cvt8_hi(__m128i wi8) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(wi8, 8)));
 }
 
 template <int NT>
-int active_groups(const float* const* ff, int n_groups, uint32_t* masks, int* active_cg) {
+BASALT_NOINLINE int active_groups_pack(const float* const* ff, int n_groups, SparseScratch* sc) {
     const __m256 z = _mm256_setzero_ps();
+    const float* f0 = ff[0];
+    const float* f1 = NT >= 2 ? ff[1] : nullptr;
+    const float* f2 = NT >= 3 ? ff[2] : nullptr;
+    const float* f3 = NT >= 4 ? ff[3] : nullptr;
     int n_active = 0;
+    float* vp = sc->vals;
     for (int cg = 0; cg < n_groups; ++cg) {
-        uint32_t mask = 0;
-        for (int t = 0; t < NT; ++t) {
-            const float* fp = ff[t] + cg * 32;
-            for (int q = 0; q < 4; ++q)
-                mask |= (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(fp + 8 * q), z, _CMP_NEQ_UQ)) << (8 * q);
+        const int off = cg * 32;
+        __m256 m0 = _mm256_cmp_ps(_mm256_loadu_ps(f0 + off), z, _CMP_NEQ_UQ);
+        __m256 m1 = _mm256_cmp_ps(_mm256_loadu_ps(f0 + off + 8), z, _CMP_NEQ_UQ);
+        __m256 m2 = _mm256_cmp_ps(_mm256_loadu_ps(f0 + off + 16), z, _CMP_NEQ_UQ);
+        __m256 m3 = _mm256_cmp_ps(_mm256_loadu_ps(f0 + off + 24), z, _CMP_NEQ_UQ);
+        if constexpr (NT >= 2) {
+            m0 = _mm256_or_ps(m0, _mm256_cmp_ps(_mm256_loadu_ps(f1 + off), z, _CMP_NEQ_UQ));
+            m1 = _mm256_or_ps(m1, _mm256_cmp_ps(_mm256_loadu_ps(f1 + off + 8), z, _CMP_NEQ_UQ));
+            m2 = _mm256_or_ps(m2, _mm256_cmp_ps(_mm256_loadu_ps(f1 + off + 16), z, _CMP_NEQ_UQ));
+            m3 = _mm256_or_ps(m3, _mm256_cmp_ps(_mm256_loadu_ps(f1 + off + 24), z, _CMP_NEQ_UQ));
         }
-        if (mask != 0) {
-            masks[n_active] = mask;
-            active_cg[n_active] = cg;
-            ++n_active;
+        if constexpr (NT >= 3) {
+            m0 = _mm256_or_ps(m0, _mm256_cmp_ps(_mm256_loadu_ps(f2 + off), z, _CMP_NEQ_UQ));
+            m1 = _mm256_or_ps(m1, _mm256_cmp_ps(_mm256_loadu_ps(f2 + off + 8), z, _CMP_NEQ_UQ));
+            m2 = _mm256_or_ps(m2, _mm256_cmp_ps(_mm256_loadu_ps(f2 + off + 16), z, _CMP_NEQ_UQ));
+            m3 = _mm256_or_ps(m3, _mm256_cmp_ps(_mm256_loadu_ps(f2 + off + 24), z, _CMP_NEQ_UQ));
+        }
+        if constexpr (NT >= 4) {
+            m0 = _mm256_or_ps(m0, _mm256_cmp_ps(_mm256_loadu_ps(f3 + off), z, _CMP_NEQ_UQ));
+            m1 = _mm256_or_ps(m1, _mm256_cmp_ps(_mm256_loadu_ps(f3 + off + 8), z, _CMP_NEQ_UQ));
+            m2 = _mm256_or_ps(m2, _mm256_cmp_ps(_mm256_loadu_ps(f3 + off + 16), z, _CMP_NEQ_UQ));
+            m3 = _mm256_or_ps(m3, _mm256_cmp_ps(_mm256_loadu_ps(f3 + off + 24), z, _CMP_NEQ_UQ));
+        }
+        const __m256 any = _mm256_or_ps(_mm256_or_ps(m0, m1), _mm256_or_ps(m2, m3));
+        if (_mm256_testz_ps(any, any)) continue;
+        const uint32_t mask = (uint32_t) _mm256_movemask_ps(m0) | ((uint32_t) _mm256_movemask_ps(m1) << 8) |
+                              ((uint32_t) _mm256_movemask_ps(m2) << 16) | ((uint32_t) _mm256_movemask_ps(m3) << 24);
+        sc->masks[n_active] = mask;
+        sc->active_cg[n_active] = cg;
+        ++n_active;
+        uint32_t pm = mask;
+        while (pm) {
+            const int j = std::countr_zero(pm);
+            pm &= pm - 1;
+            const int col = off + j;
+            vp[0] = f0[col];
+            if constexpr (NT >= 2) vp[1] = f1[col];
+            if constexpr (NT >= 3) vp[2] = f2[col];
+            if constexpr (NT >= 4) vp[3] = f3[col];
+            vp += NT;
         }
     }
     return n_active;
 }
 
-template <int NT, int RP>
-void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out, int r0, int r1) {
-    static_assert(RP == 16 || RP == 32 || RP == 64);
-    constexpr int V = RP / 8;
-    static_assert(NT * V <= 8);
-    const int n_groups = n_ff / 32;
+BASALT_FORCE_INLINE void pf_sparse_group(const uint8_t* w, size_t group_bytes, size_t n_embd, size_t ch_byte,
+                                         size_t col_stride, int r_base, int cg, uint32_t pm) {
+    const uint8_t* pg = w + (size_t) cg * group_bytes;
+    _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
+    const uint8_t* pcols = pg + n_embd + ch_byte;
+    while (pm) {
+        const int pj = std::countr_zero(pm);
+        pm &= pm - 1;
+        _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
+    }
+}
+
+BASALT_NOINLINE void pass_1tok_64(const uint8_t* w, int n_embd, const SparseScratch* sc, int n_active,
+                                  float* out0, int r_base) {
+    constexpr int kPfAhead = 2;
     const size_t group_bytes = (size_t) n_embd * 17u;
     const size_t col_stride = (size_t) (n_embd >> 1);
+    const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
+    const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
+    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const __m256 z = _mm256_setzero_ps();
+    alignas(32) float acc[64];
+    for (int v = 0; v < 8; ++v) _mm256_store_ps(acc + 8 * v, z);
+
+    const int prime = n_active < kPfAhead ? n_active : kPfAhead;
+    for (int pi = 0; pi < prime; ++pi)
+        pf_sparse_group(w, group_bytes, (size_t) n_embd, ch_byte, col_stride, r_base, sc->active_cg[pi], sc->masks[pi]);
+
+    const float* vp = sc->vals;
+    for (int ai = 0; ai < n_active; ++ai) {
+        if (ai + kPfAhead < n_active)
+            pf_sparse_group(w, group_bytes, (size_t) n_embd, ch_byte, col_stride, r_base,
+                            sc->active_cg[ai + kPfAhead], sc->masks[ai + kPfAhead]);
+        const uint8_t* g_ptr = w + (size_t) sc->active_cg[ai] * group_bytes;
+        const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
+        uint32_t mask = sc->masks[ai];
+        __m256 g0 = z, g1 = z, g2 = z, g3 = z, g4 = z, g5 = z, g6 = z, g7 = z;
+        while (mask) {
+            const int j = std::countr_zero(mask);
+            mask &= mask - 1;
+            const uint8_t* cp = cols + (size_t) j * col_stride;
+            const __m256 a0 = _mm256_broadcast_ss(vp++);
+            const __m128i q0 = _mm_loadu_si128((const __m128i*) cp);
+            const __m128i q1 = _mm_loadu_si128((const __m128i*) (cp + 16));
+            const __m128i w0 = _mm_shuffle_epi8(values, _mm_and_si128(q0, m4b));
+            g0 = _mm256_fmadd_ps(cvt8_lo(w0), a0, g0);
+            g1 = _mm256_fmadd_ps(cvt8_hi(w0), a0, g1);
+            const __m128i w1 = _mm_shuffle_epi8(values, _mm_and_si128(q1, m4b));
+            g2 = _mm256_fmadd_ps(cvt8_lo(w1), a0, g2);
+            g3 = _mm256_fmadd_ps(cvt8_hi(w1), a0, g3);
+            const __m128i w2 = _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q0, 4), m4b));
+            g4 = _mm256_fmadd_ps(cvt8_lo(w2), a0, g4);
+            g5 = _mm256_fmadd_ps(cvt8_hi(w2), a0, g5);
+            const __m128i w3 = _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q1, 4), m4b));
+            g6 = _mm256_fmadd_ps(cvt8_lo(w3), a0, g6);
+            g7 = _mm256_fmadd_ps(cvt8_hi(w3), a0, g7);
+        }
+        const uint8_t* s_ptr = g_ptr + (size_t) r_base;
+        _mm256_store_ps(acc +  0, _mm256_fmadd_ps(g0, e8m0_half_8(s_ptr +  0), _mm256_load_ps(acc +  0)));
+        _mm256_store_ps(acc +  8, _mm256_fmadd_ps(g1, e8m0_half_8(s_ptr +  8), _mm256_load_ps(acc +  8)));
+        _mm256_store_ps(acc + 16, _mm256_fmadd_ps(g2, e8m0_half_8(s_ptr + 16), _mm256_load_ps(acc + 16)));
+        _mm256_store_ps(acc + 24, _mm256_fmadd_ps(g3, e8m0_half_8(s_ptr + 24), _mm256_load_ps(acc + 24)));
+        _mm256_store_ps(acc + 32, _mm256_fmadd_ps(g4, e8m0_half_8(s_ptr + 32), _mm256_load_ps(acc + 32)));
+        _mm256_store_ps(acc + 40, _mm256_fmadd_ps(g5, e8m0_half_8(s_ptr + 40), _mm256_load_ps(acc + 40)));
+        _mm256_store_ps(acc + 48, _mm256_fmadd_ps(g6, e8m0_half_8(s_ptr + 48), _mm256_load_ps(acc + 48)));
+        _mm256_store_ps(acc + 56, _mm256_fmadd_ps(g7, e8m0_half_8(s_ptr + 56), _mm256_load_ps(acc + 56)));
+    }
+    float* dst = out0 + r_base;
+    for (int v = 0; v < 8; ++v) _mm256_storeu_ps(dst + 8 * v, _mm256_load_ps(acc + 8 * v));
+}
+
+template <int NT>
+BASALT_NOINLINE void pass_nt_16(const uint8_t* w, int n_embd, const SparseScratch* sc, int n_active,
+                                float* const* out, int r_base, int p, bool do_pf) {
+    static_assert(NT >= 1 && NT <= 4);
+    constexpr int kPfAhead = 2;
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
+    const int b0 = p & 31, hi_half = p >= 32;
     const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
     const __m128i m4b = _mm_set1_epi8(0x0f);
     const __m256 z = _mm256_setzero_ps();
 
-    uint32_t masks[kMaxGroups];
-    int active_cg[kMaxGroups];
-    const int n_active = active_groups<NT>(ff, n_groups, masks, active_cg);
+    __m256 acc00 = z, acc01 = z, acc10 = z, acc11 = z;
+    alignas(32) float acc_mem[4][16];
+    if constexpr (NT >= 3) {
+        for (int t = 0; t < NT; ++t) {
+            _mm256_store_ps(acc_mem[t], z);
+            _mm256_store_ps(acc_mem[t] + 8, z);
+        }
+    }
 
+    if (do_pf) {
+        const int prime = n_active < kPfAhead ? n_active : kPfAhead;
+        for (int pi = 0; pi < prime; ++pi)
+            pf_sparse_group(w, group_bytes, (size_t) n_embd, ch_byte, col_stride, r_base, sc->active_cg[pi], sc->masks[pi]);
+    }
+
+    const float* vp = sc->vals;
+    for (int ai = 0; ai < n_active; ++ai) {
+        if (do_pf && ai + kPfAhead < n_active)
+            pf_sparse_group(w, group_bytes, (size_t) n_embd, ch_byte, col_stride, r_base,
+                            sc->active_cg[ai + kPfAhead], sc->masks[ai + kPfAhead]);
+        const uint8_t* g_ptr = w + (size_t) sc->active_cg[ai] * group_bytes;
+        const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte + (size_t) b0;
+        uint32_t mask = sc->masks[ai];
+        __m256 g00 = z, g01 = z, g10 = z, g11 = z, g20 = z, g21 = z, g30 = z, g31 = z;
+        while (mask) {
+            const int j = std::countr_zero(mask);
+            mask &= mask - 1;
+            const __m128i q = _mm_loadu_si128((const __m128i*) (cols + (size_t) j * col_stride));
+            const __m128i nib = hi_half ? _mm_srli_epi16(q, 4) : q;
+            const __m128i w0 = _mm_shuffle_epi8(values, _mm_and_si128(nib, m4b));
+            const __m256 wv0 = cvt8_lo(w0);
+            const __m256 wv1 = cvt8_hi(w0);
+            const __m256 a0 = _mm256_broadcast_ss(vp + 0);
+            g00 = _mm256_fmadd_ps(wv0, a0, g00);
+            g01 = _mm256_fmadd_ps(wv1, a0, g01);
+            if constexpr (NT >= 2) {
+                const __m256 a1 = _mm256_broadcast_ss(vp + 1);
+                g10 = _mm256_fmadd_ps(wv0, a1, g10);
+                g11 = _mm256_fmadd_ps(wv1, a1, g11);
+            }
+            if constexpr (NT >= 3) {
+                const __m256 a2 = _mm256_broadcast_ss(vp + 2);
+                g20 = _mm256_fmadd_ps(wv0, a2, g20);
+                g21 = _mm256_fmadd_ps(wv1, a2, g21);
+            }
+            if constexpr (NT >= 4) {
+                const __m256 a3 = _mm256_broadcast_ss(vp + 3);
+                g30 = _mm256_fmadd_ps(wv0, a3, g30);
+                g31 = _mm256_fmadd_ps(wv1, a3, g31);
+            }
+            vp += NT;
+        }
+        const uint8_t* s_ptr = g_ptr + (size_t) r_base + (size_t) p;
+        const __m256 s0 = e8m0_half_8(s_ptr);
+        const __m256 s1 = e8m0_half_8(s_ptr + 8);
+        if constexpr (NT <= 2) {
+            acc00 = _mm256_fmadd_ps(g00, s0, acc00);
+            acc01 = _mm256_fmadd_ps(g01, s1, acc01);
+            if constexpr (NT == 2) {
+                acc10 = _mm256_fmadd_ps(g10, s0, acc10);
+                acc11 = _mm256_fmadd_ps(g11, s1, acc11);
+            }
+        } else {
+            _mm256_store_ps(acc_mem[0], _mm256_fmadd_ps(g00, s0, _mm256_load_ps(acc_mem[0])));
+            _mm256_store_ps(acc_mem[0] + 8, _mm256_fmadd_ps(g01, s1, _mm256_load_ps(acc_mem[0] + 8)));
+            _mm256_store_ps(acc_mem[1], _mm256_fmadd_ps(g10, s0, _mm256_load_ps(acc_mem[1])));
+            _mm256_store_ps(acc_mem[1] + 8, _mm256_fmadd_ps(g11, s1, _mm256_load_ps(acc_mem[1] + 8)));
+            _mm256_store_ps(acc_mem[2], _mm256_fmadd_ps(g20, s0, _mm256_load_ps(acc_mem[2])));
+            _mm256_store_ps(acc_mem[2] + 8, _mm256_fmadd_ps(g21, s1, _mm256_load_ps(acc_mem[2] + 8)));
+            if constexpr (NT == 4) {
+                _mm256_store_ps(acc_mem[3], _mm256_fmadd_ps(g30, s0, _mm256_load_ps(acc_mem[3])));
+                _mm256_store_ps(acc_mem[3] + 8, _mm256_fmadd_ps(g31, s1, _mm256_load_ps(acc_mem[3] + 8)));
+            }
+        }
+    }
+    if constexpr (NT <= 2) {
+        _mm256_storeu_ps(out[0] + r_base + p, acc00);
+        _mm256_storeu_ps(out[0] + r_base + p + 8, acc01);
+        if constexpr (NT == 2) {
+            _mm256_storeu_ps(out[1] + r_base + p, acc10);
+            _mm256_storeu_ps(out[1] + r_base + p + 8, acc11);
+        }
+    } else {
+        for (int t = 0; t < NT; ++t) {
+            float* dst = out[t] + r_base + p;
+            _mm256_storeu_ps(dst, _mm256_load_ps(acc_mem[t]));
+            _mm256_storeu_ps(dst + 8, _mm256_load_ps(acc_mem[t] + 8));
+        }
+    }
+}
+
+BASALT_NOINLINE void pass_2tok_32(const uint8_t* w, int n_embd, const SparseScratch* sc, int n_active,
+                                  float* const* out, int r_base, int p, bool do_pf) {
     constexpr int kPfAhead = 2;
-    for (int r_base = r0; r_base < r1; r_base += 64) {
-        const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
-        const auto pf_group = [&](int idx) {
-            const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
-            _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
-            const uint8_t* pcols = pg + (size_t) n_embd + ch_byte;
-            uint32_t pm = masks[idx];
-            while (pm) {
-                const int pj = std::countr_zero(pm);
-                pm &= pm - 1;
-                _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
+    const int hi_half = p >= 32;
+    const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
+    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const __m256 z = _mm256_setzero_ps();
+    alignas(32) float acc[2][32];
+    for (int t = 0; t < 2; ++t)
+        for (int v = 0; v < 4; ++v) _mm256_store_ps(acc[t] + 8 * v, z);
+
+    if (do_pf) {
+        const int prime = n_active < kPfAhead ? n_active : kPfAhead;
+        for (int pi = 0; pi < prime; ++pi)
+            pf_sparse_group(w, group_bytes, (size_t) n_embd, ch_byte, col_stride, r_base, sc->active_cg[pi], sc->masks[pi]);
+    }
+
+    const float* vp = sc->vals;
+    for (int ai = 0; ai < n_active; ++ai) {
+        if (do_pf && ai + kPfAhead < n_active)
+            pf_sparse_group(w, group_bytes, (size_t) n_embd, ch_byte, col_stride, r_base,
+                            sc->active_cg[ai + kPfAhead], sc->masks[ai + kPfAhead]);
+        const uint8_t* g_ptr = w + (size_t) sc->active_cg[ai] * group_bytes;
+        const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
+        uint32_t mask = sc->masks[ai];
+        __m256 g00 = z, g01 = z, g02 = z, g03 = z;
+        __m256 g10 = z, g11 = z, g12 = z, g13 = z;
+        while (mask) {
+            const int j = std::countr_zero(mask);
+            mask &= mask - 1;
+            const uint8_t* cp = cols + (size_t) j * col_stride;
+            const __m256 a0 = _mm256_broadcast_ss(vp + 0);
+            const __m256 a1 = _mm256_broadcast_ss(vp + 1);
+            vp += 2;
+            const __m128i q0 = _mm_loadu_si128((const __m128i*) cp);
+            const __m128i q1 = _mm_loadu_si128((const __m128i*) (cp + 16));
+            const __m128i w0 = _mm_shuffle_epi8(values, _mm_and_si128(hi_half ? _mm_srli_epi16(q0, 4) : q0, m4b));
+            const __m256 wv0 = cvt8_lo(w0);
+            const __m256 wv1 = cvt8_hi(w0);
+            g00 = _mm256_fmadd_ps(wv0, a0, g00); g10 = _mm256_fmadd_ps(wv0, a1, g10);
+            g01 = _mm256_fmadd_ps(wv1, a0, g01); g11 = _mm256_fmadd_ps(wv1, a1, g11);
+            const __m128i w1 = _mm_shuffle_epi8(values, _mm_and_si128(hi_half ? _mm_srli_epi16(q1, 4) : q1, m4b));
+            const __m256 wv2 = cvt8_lo(w1);
+            const __m256 wv3 = cvt8_hi(w1);
+            g02 = _mm256_fmadd_ps(wv2, a0, g02); g12 = _mm256_fmadd_ps(wv2, a1, g12);
+            g03 = _mm256_fmadd_ps(wv3, a0, g03); g13 = _mm256_fmadd_ps(wv3, a1, g13);
+        }
+        const uint8_t* s_ptr = g_ptr + (size_t) r_base + (size_t) p;
+        const __m256 s0 = e8m0_half_8(s_ptr +  0);
+        const __m256 s1 = e8m0_half_8(s_ptr +  8);
+        const __m256 s2 = e8m0_half_8(s_ptr + 16);
+        const __m256 s3 = e8m0_half_8(s_ptr + 24);
+        _mm256_store_ps(acc[0] +  0, _mm256_fmadd_ps(g00, s0, _mm256_load_ps(acc[0] +  0)));
+        _mm256_store_ps(acc[1] +  0, _mm256_fmadd_ps(g10, s0, _mm256_load_ps(acc[1] +  0)));
+        _mm256_store_ps(acc[0] +  8, _mm256_fmadd_ps(g01, s1, _mm256_load_ps(acc[0] +  8)));
+        _mm256_store_ps(acc[1] +  8, _mm256_fmadd_ps(g11, s1, _mm256_load_ps(acc[1] +  8)));
+        _mm256_store_ps(acc[0] + 16, _mm256_fmadd_ps(g02, s2, _mm256_load_ps(acc[0] + 16)));
+        _mm256_store_ps(acc[1] + 16, _mm256_fmadd_ps(g12, s2, _mm256_load_ps(acc[1] + 16)));
+        _mm256_store_ps(acc[0] + 24, _mm256_fmadd_ps(g03, s3, _mm256_load_ps(acc[0] + 24)));
+        _mm256_store_ps(acc[1] + 24, _mm256_fmadd_ps(g13, s3, _mm256_load_ps(acc[1] + 24)));
+    }
+    for (int t = 0; t < 2; ++t) {
+        float* dst = out[t] + r_base + p;
+        for (int v = 0; v < 4; ++v) _mm256_storeu_ps(dst + 8 * v, _mm256_load_ps(acc[t] + 8 * v));
+    }
+}
+
+template <int NT>
+void sparse_rows_nt(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out, int r0, int r1) {
+    SparseScratch* sc = sparse_scratch();
+    const int n_active = active_groups_pack<NT>(ff, n_ff / 32, sc);
+    for (int r_base = r0 & ~63; r_base < r1; r_base += 64) {
+        const int p_beg = (r0 > r_base) ? (r0 - r_base) : 0;
+        const int p_end = (r1 - r_base < 64) ? (r1 - r_base) : 64;
+        if constexpr (NT == 1) {
+            if (p_beg == 0 && p_end == 64) {
+                pass_1tok_64(w, n_embd, sc, n_active, out[0], r_base);
+            } else {
+                for (int p = p_beg; p < p_end; p += 16)
+                    pass_nt_16<1>(w, n_embd, sc, n_active, out, r_base, p, p == p_beg);
             }
-        };
-        for (int p = 0; p < 64; p += RP) {
-            // rows r_base + p ..: the low nibbles of the column's bytes p.. for the first 32 rows, the high ones of
-            // bytes p - 32.. for the last 32
-            const int b0 = p & 31, hi_half = p >= 32;
-            alignas(32) float acc[NT][RP];
-            for (int t = 0; t < NT; ++t)
-                for (int v = 0; v < V; ++v) _mm256_store_ps(acc[t] + 8 * v, z);
-            if (p == 0) {
-                const int prime = n_active < kPfAhead ? n_active : kPfAhead;
-                for (int pi = 0; pi < prime; ++pi) pf_group(pi);
+        } else if constexpr (NT == 2) {
+            if ((p_beg & 31) == 0 && (p_end & 31) == 0) {
+                for (int p = p_beg; p < p_end; p += 32)
+                    pass_2tok_32(w, n_embd, sc, n_active, out, r_base, p, p == p_beg);
+            } else {
+                for (int p = p_beg; p < p_end; p += 16)
+                    pass_nt_16<2>(w, n_embd, sc, n_active, out, r_base, p, p == p_beg);
             }
-            for (int ai = 0; ai < n_active; ++ai) {
-                if (p == 0 && ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
-                const int cg = active_cg[ai];
-                uint32_t mask = masks[ai];
-                const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
-                const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
-                __m256 g[NT][V];
-                for (int t = 0; t < NT; ++t)
-                    for (int v = 0; v < V; ++v) g[t][v] = z;
-                while (mask) {
-                    const int j = std::countr_zero(mask);
-                    mask &= mask - 1;
-                    const uint8_t* cp = cols + (size_t) j * col_stride;
-                    const int col = cg * 32 + j;
-                    __m256 a[NT];
-                    for (int t = 0; t < NT; ++t) a[t] = _mm256_set1_ps(ff[t][col]);
-                    if constexpr (RP == 64) {
-                        const __m128i q0 = _mm_loadu_si128((const __m128i*) cp);
-                        const __m128i q1 = _mm_loadu_si128((const __m128i*) (cp + 16));
-                        const __m128i wq[4] = {
-                            _mm_shuffle_epi8(values, _mm_and_si128(q0, m4b)),
-                            _mm_shuffle_epi8(values, _mm_and_si128(q1, m4b)),
-                            _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q0, 4), m4b)),
-                            _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q1, 4), m4b))};
-                        for (int v = 0; v < 8; ++v) {
-                            const __m256 wv = cvt8(wq[v >> 1], v & 1);
-                            for (int t = 0; t < NT; ++t) g[t][v] = _mm256_fmadd_ps(wv, a[t], g[t][v]);
-                        }
-                    } else {
-                        const __m128i q = _mm_loadu_si128((const __m128i*) (cp + b0));
-                        __m128i nib = hi_half ? _mm_srli_epi16(q, 4) : q;
-                        const __m128i w0 = _mm_shuffle_epi8(values, _mm_and_si128(nib, m4b));
-                        __m128i w1 = w0;
-                        if constexpr (RP == 32) {
-                            const __m128i q1 = _mm_loadu_si128((const __m128i*) (cp + b0 + 16));
-                            nib = hi_half ? _mm_srli_epi16(q1, 4) : q1;
-                            w1 = _mm_shuffle_epi8(values, _mm_and_si128(nib, m4b));
-                        }
-                        for (int v = 0; v < V; ++v) {
-                            const __m256 wv = cvt8(v < 2 ? w0 : w1, v & 1);
-                            for (int t = 0; t < NT; ++t) g[t][v] = _mm256_fmadd_ps(wv, a[t], g[t][v]);
-                        }
-                    }
-                }
-                const uint8_t* sc = g_ptr + (size_t) r_base + (size_t) p;
-                for (int v = 0; v < V; ++v) {
-                    const __m256 s = e8m0_half_8(sc + 8 * v);
-                    for (int t = 0; t < NT; ++t)
-                        _mm256_store_ps(acc[t] + 8 * v, _mm256_fmadd_ps(g[t][v], s, _mm256_load_ps(acc[t] + 8 * v)));
-                }
-            }
-            for (int t = 0; t < NT; ++t) {
-                float* dst = out[t] + r_base + p;
-                for (int v = 0; v < V; ++v) _mm256_storeu_ps(dst + 8 * v, _mm256_load_ps(acc[t] + 8 * v));
-            }
+        } else {
+            for (int p = p_beg; p < p_end; p += 16)
+                pass_nt_16<NT>(w, n_embd, sc, n_active, out, r_base, p, p == p_beg);
         }
     }
 }
@@ -267,10 +490,10 @@ void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff,
     if (nt <= 0 || r0 >= r1) return;
     for (int t = 0; t < nt; t += 4) {
         switch (nt - t) {
-            case 1: rows<1, 64>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-            case 2: rows<2, 32>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-            case 3: rows<3, 16>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-            default: rows<4, 16>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
+            case 1: sparse_rows_nt<1>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
+            case 2: sparse_rows_nt<2>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
+            case 3: sparse_rows_nt<3>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
+            default: sparse_rows_nt<4>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
         }
     }
 }

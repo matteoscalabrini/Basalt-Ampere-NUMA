@@ -58,7 +58,7 @@ struct ExpertJobMulti {
     uint8_t* numa_dirty = nullptr;
     /// true when `nact` points directly to GPU-quantized `block_q8_1` (36 B/block) rather than CPU `block_q8_0` (34 B).
     bool act_q8_1 = false;
-    /// true when `numa_blobs[g]` holds column-major sparse W_down layout (valid only for gateless MXFP4, nt <= MAXT).
+    /// true when `numa_blobs[g]` holds column-major sparse W_down layout (valid only for gateless MXFP4, nt <= kJobMaxT).
     bool numa_sparse_down = false;
 };
 

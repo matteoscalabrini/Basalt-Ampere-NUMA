@@ -86,7 +86,7 @@ void mxfp4_256_down_rows_fast_prepped_vnni(const uint8_t* w, size_t row_bytes, i
                                            float* const* out, int r0, int r1);
 
 /// Column-major sparse W_down in AVX2 + FMA: out[t][r] = sum_c w[r][c] * ff[t][c] in FP32 for rows [r0, r1)
-/// (multiples of 64), reading only columns where some token's ff[t][c] != 0. Requires mxfp4_sparse_down_fits and cpu_avx2_ok().
+/// (multiples of 16), reading only columns where some token's ff[t][c] != 0. Requires mxfp4_sparse_down_fits and cpu_avx2_ok().
 void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                 float* const* out, int r0, int r1);
 
