@@ -474,11 +474,14 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
         check_launch("cand_blocks");
     }
     {
-        static const bool topk12 = [] {
+        static const int topk12_mode = [] {
             const char* e = std::getenv("BASALT_TOPK12");
-            return e && e[0] != '\0' && e[0] != '0';
+            if (!e || e[0] == '\0') return -1;
+            return e[0] != '0' ? 1 : 0;
         }();
-        if (topk12)
+        constexpr int kTopk12MinKeys = 16384;
+        const bool use_topk12 = (topk12_mode == 1) || (topk12_mode < 0 && a.n_comp >= kTopk12MinKeys);
+        if (use_topk12)
             topk_kernel12<<<n_tokens, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0);
         else
             topk_kernel<<<n_tokens, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0);
