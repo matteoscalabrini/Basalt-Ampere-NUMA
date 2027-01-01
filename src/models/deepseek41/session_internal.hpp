@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -82,12 +83,43 @@ struct WindowRows {
     std::vector<void*> eq8;
     // host, on the first card's: the drafter's feature rows on their way to it
     float *h_feat = nullptr, *h_dfeat = nullptr;
+    // Opt-in BASALT_DECODE_GRAPH=1 batch layer-head graphs: bounded LRU per card, keyed by fixed BatchGraphKey.
+    static constexpr size_t kMaxBatchGraphKeys = 8;
+    struct BatchGraphEntry {
+        ctxp::BatchGraphKey key{};
+        std::vector<cudaGraphExec_t> execs;
+        uint64_t last_used = 0;
+        bool disabled = false;
+    };
+    std::vector<BatchGraphEntry> batch_g;
+    uint64_t batch_g_tick = 0;
+    static void clear_batch_entry(BatchGraphEntry& e) {
+        for (cudaGraphExec_t& g : e.execs) {
+            if (g) {
+                cudaGraphExecDestroy(g);
+                g = nullptr;
+            }
+        }
+    }
+    void drop_batch_session(uint64_t uid) {
+        if (batch_g.empty()) return;
+        core::OnDevice here(dev);
+        for (size_t i = 0; i < batch_g.size();) {
+            if (batch_g[i].key.references(uid)) {
+                clear_batch_entry(batch_g[i]);
+                batch_g.erase(batch_g.begin() + (ptrdiff_t) i);
+            } else {
+                ++i;
+            }
+        }
+    }
     // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
     // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
     float *hand_x[2] = {nullptr, nullptr}, *hand_coef[2] = {nullptr, nullptr};
     int hand_next = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
+        for (auto& e : batch_g) clear_batch_entry(e);
         for (void* p : dev_allocs) cudaFree(p);
         for (void* p : host_allocs) cudaFreeHost(p);
     }
@@ -356,6 +388,72 @@ private:
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
     void sync_rewind(int64_t pos);
     // session_batch.cpp
+    static bool decode_graph_on();
+    static uint64_t next_session_uid() {
+        static std::atomic<uint64_t> next{1};
+        return next.fetch_add(1, std::memory_order_relaxed);
+    }
+    WindowRows::BatchGraphEntry& batch_graph_entry(WindowRows& rows, const ctxp::BatchGraphKey& key);
+    template <class F>
+    bool run_batch_graph(WindowRows::BatchGraphEntry& entry, int il, int range_lo, int range_hi, int R, F&& body) {
+        if (entry.disabled) return body();
+        cudaGraphExec_t& slot = entry.execs[(size_t) il];
+        if (!slot) {
+            // Sync previous layer before capture while TP peers are idle (force_single was set at range_lo).
+            if (il > range_lo) (void) cudaStreamSynchronize(stream_);
+            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+                WindowRows::clear_batch_entry(entry);
+                entry.disabled = true;
+                return body();
+            }
+            const bool ok = body();
+            cudaGraph_t g = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
+            if (!ok) {
+                if (g) cudaGraphDestroy(g);
+                WindowRows::clear_batch_entry(entry);
+                entry.disabled = true;
+                return false;
+            }
+            cudaGraphExec_t exec = nullptr;
+            if (ce == cudaSuccess) cudaGraphInstantiateWithFlags(&exec, g, 0ULL);   // uniform priority for batch
+            if (g) cudaGraphDestroy(g);
+            if (ce != cudaSuccess || !exec) {
+                if (exec) cudaGraphExecDestroy(exec);
+                (void) cudaGetLastError();
+                WindowRows::clear_batch_entry(entry);
+                entry.disabled = true;
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    basalt::log::warn("basalt batch", "batch head graph capture failed (layer %d): falling back to eager", il);
+                }
+                return body();
+            }
+            slot = exec;
+            static std::atomic<unsigned> captured{0};
+            if (captured.fetch_add(1, std::memory_order_relaxed) == 0) {
+                basalt::log::info("basalt batch", "batch head graphs on (BASALT_DECODE_GRAPH=1): first layer captured");
+            }
+        }
+        bool force_single = false;
+        if (il == range_lo) {
+            for (int l = range_lo + 1; l < range_hi; ++l) {
+                if (!entry.execs[(size_t) l]) {
+                    force_single = true;
+                    break;
+                }
+            }
+        }
+        if (!ops_->arm_tp_attn(il, R, err_, force_single)) return false;
+        const cudaError_t e = core::window_sync::timed_graph_launch(slot, stream_);
+        if (e != cudaSuccess) {
+            ops_->abort_tp_attn();
+            return fail(std::string("CUDA error: ") + cudaGetErrorString(e));
+        }
+        return true;
+    }
+    void drain_batch_streams();
     bool run_batch_head(const model::BatchView& v, int R, void* st);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
@@ -465,7 +563,16 @@ private:
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
     float* blogits_ = nullptr;  // a batch window's logits (the card's WindowRows), which each segment's take copies out
+    uint64_t session_uid_ = next_session_uid();
     std::shared_ptr<WindowRows> rows_[2];   // [card] the window rows every session shares there
+    struct BatchGraphGuard {
+        Session* owner = nullptr;
+        ~BatchGraphGuard() {
+            if (!owner) return;
+            for (auto& r : owner->rows_)
+                if (r) r->drop_batch_session(owner->session_uid_);
+        }
+    } batch_graph_guard_{this};
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     // per Engram layer: its dequantized rows (mapped host memory) as the host and the kernels see them, the projection's
     // q8_1 scratch and result; the stream a projection one layer ahead runs on, its start and its end per layer

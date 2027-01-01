@@ -149,6 +149,28 @@ int main() {
     CHECK(!graph_use_node_priority(true, 1, true) && !graph_use_node_priority(true, 8, true));
     CHECK(!graph_use_node_priority(false, 1, false) && !graph_use_node_priority(false, 8, false));
 
+    {
+        BatchGraphKey a{}, b{};
+        a.n = 2; a.R = 6; a.flags = 0; a.range_lo = 0;
+        a.seg_uid[0] = 101; a.seg_rows[0] = 4;
+        a.seg_uid[1] = 202; a.seg_rows[1] = 2;
+        b = a;
+        CHECK(a == b);
+        CHECK(a.references(101) && a.references(202) && !a.references(303));
+        b.seg_uid[1] = 303;   // destroyed/recreated session at same heap address gets a new monotonic UID
+        CHECK(a != b);
+        b = a; b.seg_rows[0] = 3; b.seg_rows[1] = 3;
+        CHECK(a != b);
+        b = a; b.flags = 1;
+        CHECK(a != b);
+        b = a; b.tail_skip = 1;
+        CHECK(a != b);
+        b = a; b.prior_bits = 0x3f800000u;
+        CHECK(a != b);
+        b = a; b.range_lo = 20;
+        CHECK(a != b);
+    }
+
     if (g_fail == 0) std::printf("context_policy_test: ok\n");
     return g_fail ? 1 : 0;
 }

@@ -158,4 +158,34 @@ inline bool graph_use_node_priority(bool head, int T, bool reproducible) {
     return head && T == 1 && !reproducible;
 }
 
+/// Fixed-size, zero-allocation composition key for BASALT_DECODE_GRAPH batch layer-head graphs.
+/// Bakes every session UID (monotonic, immune to pointer reuse), each segment's row count, total rows R,
+/// lossy routing parameters, need_x0, and split range start so stale graphs are never replayed.
+struct BatchGraphKey {
+    static constexpr int kMaxSegs = 64;
+    uint32_t n = 0;
+    uint32_t R = 0;
+    uint32_t flags = 0;        // bit 0: lossy active, bit 1: need_x0
+    uint32_t tail_skip = 0;
+    uint32_t prior_bits = 0;
+    uint32_t range_lo = 0;
+    uint64_t seg_uid[kMaxSegs] = {};
+    uint8_t seg_rows[kMaxSegs] = {};
+
+    bool operator==(const BatchGraphKey& o) const {
+        if (n != o.n || R != o.R || flags != o.flags || tail_skip != o.tail_skip ||
+            prior_bits != o.prior_bits || range_lo != o.range_lo)
+            return false;
+        for (uint32_t i = 0; i < n; ++i)
+            if (seg_uid[i] != o.seg_uid[i] || seg_rows[i] != o.seg_rows[i]) return false;
+        return true;
+    }
+    bool operator!=(const BatchGraphKey& o) const { return !(*this == o); }
+    bool references(uint64_t uid) const {
+        for (uint32_t i = 0; i < n; ++i)
+            if (seg_uid[i] == uid) return true;
+        return false;
+    }
+};
+
 }  // namespace basalt::models::deepseek41::ctxp
