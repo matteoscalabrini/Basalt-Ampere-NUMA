@@ -32,7 +32,7 @@ int64_t proj_width(const Geometry& g) {
 // `batch`: a batch window's (every row on the window kernels, the attention a segment of at most kRows rows at a time);
 // otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false) {
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
@@ -70,16 +70,21 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
-    // A prompt's attention and expert products run serially. The score buffer can hold the grouped scratch.
+    // A prompt's attention and expert products run serially (score buffer holds grouped scratch).
+    // In a batch window, idx_select_segs leaves only w.sel live before attention runs on the same stream, so attention
+    // partials reuse w.scores without changing the tier's non-batch placement budget.
+    const size_t attention = attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context);
+    const bool share_scores = batch && reuse;
     size_t score_bytes = (size_t) w.score_cap * sizeof(float);
     if (chunk) {
         const int entries = std::max(iq::kEntries, kRows * g.n_used);
         score_bytes = std::max(score_bytes, bk::native_expert_scratch_bytes(entries, g.n_ff_exp));
     }
+    if (share_scores) score_bytes = std::max(score_bytes, attention);
     w.scores = (float*) a(score_bytes);
     if (chunk) w.ex_scr = w.scores;
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
-    w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
+    w.attn_scr = share_scores ? w.scores : a(attention);
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
@@ -221,7 +226,7 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
     lay_drafts(d, g, context, count);
     count(lp_floats(g) * 4);
     if (rows > 0) {
-        lay_work(w, g, rows, context, count, true);
+        lay_work(w, g, rows, context, count, true, true);
         count((size_t) rows * g.n_vocab * 4);
         BatchScratch b;
         lay_batch_drafts(b, g, rows, count);
@@ -252,7 +257,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
     if (mtp) lay_drafts(b.draft, g, context, a);
     b.lp = (float*) a(lp_floats(g) * 4);
     if (ok && rows > 0) {
-        lay_work(b.w, g, rows, context, a, true);
+        lay_work(b.w, g, rows, context, a, true, true);
         b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
         if (mtp) lay_batch_drafts(b, g, rows, a);
         lay_row_kv(b, g, a);
