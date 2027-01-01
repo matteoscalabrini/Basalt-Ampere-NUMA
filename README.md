@@ -223,7 +223,7 @@ numactl --interleave=all bin/basalt serve \
 | `--max-context` | tokens (default `8192`) | Per-conversation KV capacity (up to `1048576` on DeepSeek-V4.1) |
 | `--spec` | integer window (`0` disables) | Speculative decoding window (`32` for DSpark on DS4.1, `16` for batched MTP on M5) |
 | `--ple-io` | `direct` (default), `ram` | Engram / n-gram table I/O; `ram` locks the table in RAM for zero-I/O-wait GPU dequant |
-| `--vision` | `off` (default), `dynamic`, `GPU` | Vision encoder residency (`dynamic` loads on demand and gates static VRAM reserve when off) |
+| `--vision` | `off` (default), `dynamic`, `cpu`, or GPU index | Vision encoder residency (`dynamic` loads on demand and gates static VRAM reserve when off) |
 | `--reproducible` | switch (default `off`) | Enforces deterministic multi-token / CUDA graph execution ordering |
 
 ### Environment Tuning Knobs (Defaults vs. Opt-In Overrides)
