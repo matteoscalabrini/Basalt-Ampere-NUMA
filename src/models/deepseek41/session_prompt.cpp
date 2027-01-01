@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
+#include "models/deepseek41/attn_batch.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -281,7 +282,8 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_cap) {
     // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
     void*& holder = m_.short_prompt_holder();
     if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
-    const prefillp::Dims d = m_.prompt_dims();
+    prefillp::Dims d = m_.prompt_dims();
+    attn_batch_wide_bytes(m_.pack(), d.attn_in_bytes, d.attn_out_bytes);
     // what every card holds is what the chunk gets: a split sizes to the tighter card
     uint64_t free_b = ~0ull, total_b = 0;
     std::string why;
@@ -340,7 +342,8 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_cap) {
 }
 
 uint64_t Session::prefill_lend_bytes(int tokens) const {
-    const prefillp::Dims d = m_.prompt_dims();
+    prefillp::Dims d = m_.prompt_dims();
+    attn_batch_wide_bytes(m_.pack(), d.attn_in_bytes, d.attn_out_bytes);
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (512ull << 20);

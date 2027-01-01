@@ -406,6 +406,33 @@ int main() {
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
     }
 
+    // Wide MXFP8 attention pieces: no growth at kAttnSub, 4K in / 2K out for >= 4K chunks.
+    {
+        const AttnPieces a0 = attn_pieces(false, false, 8192);
+        CHECK(a0.in == kAttnSub && a0.out == kAttnSub);
+        const AttnPieces a1 = attn_pieces(true, true, 1024);
+        CHECK(a1.in == 1024 && a1.out == 1024);
+        const AttnPieces a2 = attn_pieces(true, true, 2048);
+        CHECK(a2.in == 2048 && a2.out == 2048);
+        const AttnPieces a4 = attn_pieces(true, true, 8192);
+        CHECK(a4.in == kAttnWideIn && a4.out == kAttnWideOut);
+
+        Dims dm{};
+        dm.n_embd = 5120;
+        dm.n_used = 8;
+        dm.n_expert = 384;
+        dm.n_ff_exp = 2048;
+        dm.expert_blob_bytes = 18ull << 20;
+        dm.attn_fixed_bytes = 300ull << 20;
+        const uint64_t base_1k = fixed_bytes(dm, 1024);
+        const uint64_t base_4k = fixed_bytes(dm, 4096);
+        dm.attn_in_bytes = (512ull + 1280ull) * 4ull;
+        dm.attn_out_bytes = 8192ull * 4ull;
+        CHECK(fixed_bytes(dm, 1024) == base_1k);
+        const uint64_t want_delta = dm.attn_in_bytes * 3072ull + dm.attn_out_bytes * 1024ull + 4ull * 3072ull;
+        CHECK(fixed_bytes(dm, 4096) == base_4k + want_delta);
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;
