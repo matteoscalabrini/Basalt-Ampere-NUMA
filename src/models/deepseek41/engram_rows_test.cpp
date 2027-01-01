@@ -200,6 +200,39 @@ int main() {
                        engram_row_bytes(kEngramMxfp8, 33) == 0 && engram_row_bytes(kEngramQ5K, 128) == 0 &&
                        engram_row_bytes(kEngramIq4Nl, 33) == 0 && engram_row_bytes(kEngramQ5K, 0) == 0 &&
                        engram_row_bytes(8, 256) == 0;
+    // Exhaustive 256x256 (scale x code) parity check of the branchless sm_86 bit formula against engram_row_f32,
+    // including subnormal scale 0x00, overflow scale 0xFE, NaN scale 0xFF, -0.0 (0x80), and NaN codes 0x7F/0xFF.
+    int bad_gpu_bits = 0;
+    {
+        auto u32_to_f32 = [](uint32_t u) -> float { float f; std::memcpy(&f, &u, 4); return f; };
+        auto f32_to_u32 = [](float f) -> uint32_t { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+        auto gpu_ue8m0 = [&](uint8_t u) -> float {
+            if (u == 0xFFu) return 0.0f;
+            return u == 0u ? u32_to_f32(0x00400000u) : u32_to_f32((uint32_t) u << 23);
+        };
+        auto gpu_e4m3 = [&](uint8_t raw) -> float {
+            const uint32_t abs_c = raw & 0x7Fu;
+            if (abs_c == 0x7Fu) return 0.0f;
+            const uint32_t sign = (uint32_t) (raw & 0x80u) << 24;
+            if (abs_c < 8u) return u32_to_f32(sign | f32_to_u32((float) abs_c * (1.0f / 512.0f)));
+            return u32_to_f32(sign | ((abs_c + 960u) << 20));
+        };
+        uint8_t blk[33];
+        float cpu_out[32];
+        for (int sc = 0; sc < 256; ++sc) {
+            blk[0] = (uint8_t) sc;
+            for (int base = 0; base < 256; base += 32) {
+                for (int j = 0; j < 32; ++j) blk[1 + j] = (uint8_t) (base + j);
+                engram_row_f32(kEngramMxfp8, 32, blk, cpu_out);
+                const float gsc = gpu_ue8m0((uint8_t) sc);
+                for (int j = 0; j < 32; ++j) {
+                    const float gv = gpu_e4m3((uint8_t) (base + j)) * gsc;
+                    if (std::memcmp(&gv, &cpu_out[j], 4) != 0) ++bad_gpu_bits;
+                }
+            }
+        }
+    }
+    std::printf("MXFP8 sm_86 bit formula (all 256x256 scale x code): %s\n", bad_gpu_bits ? "FAIL" : "bit-exact");
     std::printf("row sizes: %s\n", sizes ? "ok" : "FAIL");
-    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || !sizes ? 1 : 0;
+    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || bad_gpu_bits || !sizes ? 1 : 0;
 }

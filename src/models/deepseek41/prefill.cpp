@@ -470,31 +470,11 @@ private:
     // holds the reader's pointer into it.
     struct EngramReads {
         int64_t pos0 = -1;
-        int T = 0;
+        int T = 0, set = -1;
         uint64_t hash = 0;
-        int set = -1;
         std::vector<ngram::PleReader::Ticket> tickets;
-        std::vector<uint8_t> open;
+        std::vector<uint8_t> open, issued;   // asked for and not yet collected; issued this chunk
     };
-
-    static uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
-                                       const std::vector<int32_t>& hist) {
-        uint64_t h = 14695981039346656037ull;
-        auto mix = [&](uint64_t v) {
-            h ^= v;
-            h *= 1099511628211ull;
-        };
-        mix((uint64_t) pos0);
-        mix((uint64_t) T);
-        const int np = n_gram - 1;
-        for (int j = 0; j < np; ++j) {
-            const int64_t q = pos0 - np + j;
-            const int32_t p = (q >= 0 && q < (int64_t) hist.size()) ? hist[(size_t) q] : 0;
-            mix((uint32_t) p);
-        }
-        for (int t = 0; t < T; ++t) mix((uint32_t) tokens[t]);
-        return h;
-    }
 
     /// Where a chunk's Engram staging went: the SSD wait, the CPU dequant, the CPU's copy and slot waits, and the GPU's
     /// wait at the layer that reads the rows.
@@ -506,30 +486,31 @@ private:
         return host_->engram_raw[r.set].data() + layer * host_->engram_layer;
     }
 
-    // Reads into the set `other` does not hold.
-    void issue_reads(EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
-                     const std::vector<int32_t>& hist) {
+    // Opens a chunk's reads into the set `other` does not hold; `issue_layer` issues one layer's reads on demand.
+    void open_reads(EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
+                    const std::vector<int32_t>& hist) {
         const EngramInfo& en = m_.pack().engram;
-        const int n_cols = en.hash.n_cols();
         finish_reads(r);
-        r.pos0 = pos0;
-        r.T = T;
-        r.hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
-        r.set = other.set == 0 ? 1 : 0;
+        r.pos0 = pos0; r.T = T; r.set = other.set == 0 ? 1 : 0;
+        r.hash = prefillp::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
         r.tickets.assign(en.layers.size(), {});
-        r.open.assign(en.layers.size(), 1);
+        r.open.assign(en.layers.size(), 0); r.issued.assign(en.layers.size(), 0);
+    }
+
+    void issue_layer(EngramReads& r, size_t k, const int32_t* tokens, const std::vector<int32_t>& hist) {
+        if (r.issued[k]) return;
+        const EngramInfo& en = m_.pack().engram;
         int32_t prev[8] = {0};
         const int np = en.hash.n_gram - 1;
         for (int j = 0; j < np; ++j) {
-            const int64_t q = pos0 - np + j;
+            const int64_t q = r.pos0 - np + j;
             prev[j] = q >= 0 ? hist[(size_t) q] : 0;
         }
-        for (size_t k = 0; k < en.layers.size(); ++k) {
-            std::vector<int32_t> ids((size_t) T * n_cols);
-            engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
-            std::vector<uint32_t> rows(ids.begin(), ids.end());
-            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
-        }
+        std::vector<int32_t> ids((size_t) r.T * en.hash.n_cols());
+        engram_hash(en.hash, (int) k, tokens, r.T, r.pos0, r.pos0 == 0 ? nullptr : prev, ids.data());
+        std::vector<uint32_t> rows(ids.begin(), ids.end());
+        r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
+        r.issued[k] = r.open[k] = 1;
     }
 
     void finish_reads(EngramReads& r) {
@@ -556,12 +537,17 @@ private:
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
-        if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
-            kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
-            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
-            kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
-            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
-            return true;
+        if (nr > 0 && en.row_values == 256 && raw_bytes <= cd.stage_raw_bytes) {
+            const bool gpu_mx8 = en.type == kEngramMxfp8 && en.row_bytes == engram_row_bytes(kEngramMxfp8, 256);
+            const bool gpu_iq = !gpu_mx8 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
+                                kernels::embed_type_supported(en.type);
+            if (gpu_mx8 || gpu_iq) {
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                if (gpu_mx8) engram_dequant_mxfp8_f32(cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+                else kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+                DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+                return true;
+            }
         }
         for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
             const size_t np = std::min(piece, nr - p0);
@@ -707,16 +693,16 @@ private:
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
         if (!en.layers.empty() && !embd) {
-            const uint64_t cur_hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+            const uint64_t cur_hash = prefillp::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
             if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
                 cur = std::move(ahead_);
                 ahead_ = EngramReads{};
             } else {
                 finish_reads(ahead_);
                 ahead_ = EngramReads{};
-                issue_reads(cur, ahead_, tokens, T, pos0, hist);
+                open_reads(cur, ahead_, tokens, T, pos0, hist);
             }
-            if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
+            if (next && next_T > 0) open_reads(ahead_, cur, next, next_T, pos0 + T, hist);
         }
 
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
@@ -739,12 +725,21 @@ private:
         // Picture rows (`embd != nullptr`) skip Engram completely, so none are staged or timed.
         const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
         std::vector<uint8_t> staged(en.layers.size(), 0);
+        // Issue only the earliest Engram layer up front; defer later layers and next chunk until layer 0 is in flight.
+        if (!eng_order.empty()) issue_layer(cur, eng_order[0], tokens, hist);
+        const auto issue_rest = [&] {
+            if (embd || en.layers.empty()) return;
+            for (size_t k : eng_order) issue_layer(cur, k, tokens, hist);
+            if (next && next_T > 0)
+                for (size_t k = 0; k < en.layers.size(); ++k) issue_layer(ahead_, k, next, hist);
+        };
         const auto next_unstaged = [&]() {
             for (size_t i : eng_order)
                 if (!staged[i]) return i;
             return en.layers.size();
         };
         const auto stage_one = [&](size_t k) -> bool {
+            if (!cur.issued[k]) issue_layer(cur, k, tokens, hist);
             if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing)) return false;
             staged[k] = 1;
             return true;
@@ -756,7 +751,7 @@ private:
             const size_t nk = next_unstaged();
             if (nk >= en.layers.size() || en.layers[nk] == il) return true;
             const int c = m_.card_of(en.layers[nk]);
-            if (held[c] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+            if (held[c] || !cur.issued[nk] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
             if (!stage_one(nk)) return false;
             held[c] = true;
             return true;
@@ -886,6 +881,7 @@ private:
                 ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
                 DS_CUDA(cudaLaunchHostFunc(st, &prefill_detail::tick, &ticks_[(size_t) il]));
             }
+            if (il == 0) issue_rest();
         }
         for (int c = 0; c < nc_; ++c) {
             core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[c], pos0);

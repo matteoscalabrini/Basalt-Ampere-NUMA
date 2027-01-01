@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 
 using namespace dstest;
 using namespace basalt::models::deepseek41;
@@ -135,6 +136,90 @@ int main(int argc, char** argv) {
         std::snprintf(name, sizeof name, "engram_apply T=%d", T);
         bench_line(name, bench_us([&] { engram_apply(dkv.p, gw.p, nullptr, T, a, dx.p, nullptr); }),
                    (double) T * (KVW + 2 * HC * D) * 4 + (double) HC * D * 4);
+    }
+
+    // ---- MXFP8 Engram GPU dequant parity: exhaustive 256x256 scales x codes + random rows + invariance + microbench
+    {
+        constexpr int kRows = 256, kCols = 256;
+        const size_t rb = engram_row_bytes(kEngramMxfp8, kCols);
+        std::vector<uint8_t> raw_h((size_t) kRows * rb);
+        for (int sc_i = 0; sc_i < kRows; ++sc_i) {
+            uint8_t* row = raw_h.data() + (size_t) sc_i * rb;
+            for (int b = 0; b < 8; ++b) {
+                row[b * 33] = (uint8_t) sc_i;
+                for (int j = 0; j < 32; ++j) row[b * 33 + 1 + j] = (uint8_t) (b * 32 + j);
+            }
+        }
+        std::vector<float> ref_h((size_t) kRows * kCols);
+        for (int r = 0; r < kRows; ++r)
+            engram_row_f32(kEngramMxfp8, kCols, raw_h.data() + (size_t) r * rb, ref_h.data() + (size_t) r * kCols);
+        Dev<uint8_t> draw(raw_h);
+        Dev<float> dgpu((size_t) kRows * kCols);
+        engram_dequant_mxfp8_f32(draw.p, (int64_t) kRows * kCols, dgpu.p, nullptr);
+        const std::vector<float> got_h = dgpu.down();
+        const bool bit_exact = !std::memcmp(got_h.data(), ref_h.data(), ref_h.size() * sizeof(float));
+        std::vector<float> fin_got, fin_ref;
+        fin_got.reserve(got_h.size());
+        fin_ref.reserve(ref_h.size());
+        int non_finite = 0;
+        for (size_t i = 0; i < ref_h.size(); ++i) {
+            if (std::isfinite(ref_h[i]) && std::isfinite(got_h[i])) {
+                fin_got.push_back(got_h[i]);
+                fin_ref.push_back(ref_h[i]);
+            } else {
+                ++non_finite;
+            }
+        }
+        const Err em = compare(fin_got, fin_ref);
+        std::printf("engram_dequant_mxfp8_f32 (all 256x256 scale x code): %s (finite max abs %.2e max rel %.2e, %d expected non-finite)\n",
+                    bit_exact ? "bitwise identical" : "DIFFERS", em.max_abs, em.max_rel, non_finite);
+        v.expect(bit_exact && em.max_abs == 0.0, "engram_dequant_mxfp8_f32 must be bit-exact with engram_row_f32");
+
+        {
+            constexpr int kRandRows = 512;
+            std::vector<uint8_t> r_raw((size_t) kRandRows * rb);
+            uint32_t st = 0x51a7c321u;
+            auto next_u8 = [&]() -> uint8_t {
+                st = st * 1664525u + 1013904223u;
+                return (uint8_t) (st >> 24);
+            };
+            for (uint8_t& x : r_raw) x = next_u8();
+            for (int r = 0; r < kRandRows; ++r)
+                for (int b = 0; b < 8; ++b)
+                    r_raw[(size_t) r * rb + (size_t) b * 33] = (uint8_t) (100 + (next_u8() % 21));
+            std::vector<float> r_ref((size_t) kRandRows * kCols);
+            for (int r = 0; r < kRandRows; ++r)
+                engram_row_f32(kEngramMxfp8, kCols, r_raw.data() + (size_t) r * rb, r_ref.data() + (size_t) r * kCols);
+            Dev<uint8_t> dr_raw(r_raw);
+            Dev<float> dr_gpu((size_t) kRandRows * kCols);
+            engram_dequant_mxfp8_f32(dr_raw.p, (int64_t) kRandRows * kCols, dr_gpu.p, nullptr);
+            const std::vector<float> r_got = dr_gpu.down();
+            const bool r_exact = !std::memcmp(r_got.data(), r_ref.data(), r_ref.size() * sizeof(float));
+            const Err er = compare(r_got, r_ref);
+            std::printf("engram_dequant_mxfp8_f32 (%d random rows): %s (max abs %.2e max rel %.2e)\n",
+                        kRandRows, r_exact ? "bitwise identical" : "DIFFERS", er.max_abs, er.max_rel);
+            v.expect(r_exact && er.max_abs == 0.0, "engram_dequant_mxfp8_f32 random rows differ from engram_row_f32");
+        }
+
+        bool inv = true;
+        for (int n_sub : {1, 3, 7, 16})
+            for (int off : {0, 5, 19}) {
+                Dev<float> dsub((size_t) n_sub * kCols);
+                engram_dequant_mxfp8_f32(draw.p + (size_t) off * rb, (int64_t) n_sub * kCols, dsub.p, nullptr);
+                const std::vector<float> sub = dsub.down();
+                inv = inv && !std::memcmp(sub.data(), got_h.data() + (size_t) off * kCols, sub.size() * sizeof(float));
+            }
+        std::printf("engram_dequant_mxfp8_f32 batch/position invariance: %s\n", inv ? "bitwise identical" : "DIFFERS");
+        v.expect(inv, "engram_dequant_mxfp8_f32 depends on batch width or position");
+
+        constexpr int64_t kBenchRows = 16384LL * 24;
+        std::vector<uint8_t> b_raw((size_t) kBenchRows * rb);
+        for (size_t i = 0; i < b_raw.size(); ++i) b_raw[i] = raw_h[i % raw_h.size()];
+        Dev<uint8_t> db_raw(b_raw);
+        Dev<float> db_out((size_t) kBenchRows * kCols);
+        const double bytes = (double) kBenchRows * ((double) rb + (double) kCols * 4.0);
+        bench_line("engram_dequant_mxfp8_f32 (16K x 24 cols)",
+                   bench_us([&] { engram_dequant_mxfp8_f32(db_raw.p, kBenchRows * kCols, db_out.p, nullptr); }), bytes);
     }
 
     // ---- fixtures
