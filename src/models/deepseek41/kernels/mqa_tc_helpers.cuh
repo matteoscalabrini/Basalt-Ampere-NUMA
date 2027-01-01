@@ -77,4 +77,43 @@ __device__ __forceinline__ uint4 fp4x8_to_h8(uint32_t codes, __half2 scale) {
     return make_uint4(d[0], d[1], d[2], d[3]);
 }
 
+// Table-free PRMT/shift decoders, bit-exact vs the paths above on every value the cache writers store.
+// E4M3 -> FP16 shifts the code bits into half2 of value * 2^-8, folding 2^8 into the UE8M0 scale (2^(sb-119)).
+// E2M1 -> FP16 uses PRMT byte tables for the 8 magnitudes (low bytes are all 0) and XORs the sign bit.
+__device__ __forceinline__ uint32_t hmul2u(uint32_t a, __half2 b) {
+    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&a), b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ uint32_t e4m3x2_raw(uint32_t w, uint32_t sel) {
+    const uint32_t t = __byte_perm(w, 0u, sel);
+    return (((t << 1) & 0x01000100u) | (t & 0x007F007Fu)) << 7;
+}
+
+__device__ __forceinline__ uint4 e4m3x16_to_h16(uint4 w, __half2 s8) {
+    return make_uint4(hmul2u(e4m3x2_raw(w.x, 0x4140u), s8), hmul2u(e4m3x2_raw(w.x, 0x4342u), s8),
+                      hmul2u(e4m3x2_raw(w.y, 0x4140u), s8), hmul2u(e4m3x2_raw(w.y, 0x4342u), s8));
+}
+
+__device__ __forceinline__ uint4 e4m3x16_to_h16_b(uint4 w, __half2 s8) {
+    return make_uint4(hmul2u(e4m3x2_raw(w.z, 0x4140u), s8), hmul2u(e4m3x2_raw(w.z, 0x4342u), s8),
+                      hmul2u(e4m3x2_raw(w.w, 0x4140u), s8), hmul2u(e4m3x2_raw(w.w, 0x4342u), s8));
+}
+
+__device__ __forceinline__ __half2 e4m3x2_scale(uint32_t sc16) {
+    const uint32_t raw = e4m3x2_raw(sc16, 0x4140u);
+    return __hmul2(*reinterpret_cast<const __half2*>(&raw), __float2half2_rn(256.0f));
+}
+
+__device__ __forceinline__ uint4 e2m1x8_to_h8(uint32_t codes, __half2 scale) {
+    const uint32_t TH_L = 0x3E3C3800u, TH_H = 0x46444240u;
+    const uint32_t hi = codes >> 16;
+    const uint32_t s0 = __byte_perm(0x80808080u, 0u, ((~(codes >> 3)) & 0x1111u) << 2);
+    const uint32_t s1 = __byte_perm(0x80808080u, 0u, ((~(hi >> 3)) & 0x1111u) << 2);
+    const uint32_t h0 = __byte_perm(TH_L, TH_H, codes) ^ s0;
+    const uint32_t h1 = __byte_perm(TH_L, TH_H, hi) ^ s1;
+    return make_uint4(hmul2u(__byte_perm(h0, 0u, 0x1504u), scale), hmul2u(__byte_perm(h0, 0u, 0x3726u), scale),
+                      hmul2u(__byte_perm(h1, 0u, 0x1504u), scale), hmul2u(__byte_perm(h1, 0u, 0x3726u), scale));
+}
+
 }  // namespace basalt::models::deepseek41::mqa_tc

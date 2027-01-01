@@ -37,8 +37,10 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
-using mqa_tc::e4m3x2_to_h2;
-using mqa_tc::fp4x8_to_h8;
+using mqa_tc::e2m1x8_to_h8;
+using mqa_tc::e4m3x16_to_h16;
+using mqa_tc::e4m3x16_to_h16_b;
+using mqa_tc::e4m3x2_scale;
 using mqa_tc::ldsm4;
 using mqa_tc::ldsm4t;
 using mqa_tc::mma16816_hacc;
@@ -46,11 +48,12 @@ using mqa_tc::mma16816_hacc;
 constexpr int kMmaCells = 32;
 constexpr int kLd = kAttnHeadDim + 8;   // 520 halves (zero bank conflicts for ldmatrix)
 constexpr int kPLd = kMmaCells + 8;     // 40 halves
+constexpr int kSPLd = kMmaCells + 4;    // 36 floats (dodge 8-way write bank aliasing on sp)
 constexpr int kBlockHeads = 32;         // 2 blocks of 32 heads = 64 heads total
 constexpr int kThreads = 512;           // 16 warps/block (4 warps/sub-core)
 
 constexpr size_t kSmemBytes = (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
-                              (2 * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
+                              (2 * (size_t) kBlockHeads * kSPLd + 2 * kBlockHeads) * sizeof(float) +
                               kMmaCells * sizeof(int);
 
 __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, float step, float mscale, bool inverse) {
@@ -78,8 +81,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     uint16_t* qh = reinterpret_cast<uint16_t*>(smraw);
     uint16_t* ks = qh + M * kLd;
     uint16_t* ph = ks + kMmaCells * kLd;
-    float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [2][M][32]
-    float* alpha_s = sp + 2 * M * kMmaCells;
+    float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [2][M][kSPLd]
+    float* alpha_s = sp + 2 * M * kSPLd;
     float* l_s = alpha_s + M;
     int* row_ok = reinterpret_cast<int*>(l_s + M);
 
@@ -145,10 +148,10 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             }
             const int row = rg * 16 + (lane >> 2);
             const int col = cp * 8 + (lane & 3) * 2;
-            sp[(kh * M + row) * 32 + col] = cf[0];
-            sp[(kh * M + row) * 32 + col + 1] = cf[1];
-            sp[(kh * M + row + 8) * 32 + col] = cf[2];
-            sp[(kh * M + row + 8) * 32 + col + 1] = cf[3];
+            sp[(kh * M + row) * kSPLd + col] = cf[0];
+            sp[(kh * M + row) * kSPLd + col + 1] = cf[1];
+            sp[(kh * M + row + 8) * kSPLd + col] = cf[2];
+            sp[(kh * M + row + 8) * kSPLd + col + 1] = cf[3];
         }
         __syncthreads();
 
@@ -157,7 +160,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
             const int h = w * 2 + hh;
-            const float sc = valid_lane ? (sp[h * 32 + lane] + sp[(M + h) * 32 + lane]) : -INFINITY;
+            const float sc = valid_lane ? (sp[h * kSPLd + lane] + sp[(M + h) * kSPLd + lane]) : -INFINITY;
             float mx = sc;
 #pragma unroll
             for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
@@ -227,19 +230,11 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 const uint8_t* row = win_base + (size_t) r * kWinRowBytes;
                 const uint4 u0 = reinterpret_cast<const uint4*>(row)[l16 * 2];
                 const uint4 u1 = reinterpret_cast<const uint4*>(row)[l16 * 2 + 1];
-                const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]));
-                *reinterpret_cast<uint4*>(dst) = make_uint4(
-                    e4m3x2_to_h2(u0.x & 0xffffu, hs), e4m3x2_to_h2(u0.x >> 16, hs),
-                    e4m3x2_to_h2(u0.y & 0xffffu, hs), e4m3x2_to_h2(u0.y >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 8) = make_uint4(
-                    e4m3x2_to_h2(u0.z & 0xffffu, hs), e4m3x2_to_h2(u0.z >> 16, hs),
-                    e4m3x2_to_h2(u0.w & 0xffffu, hs), e4m3x2_to_h2(u0.w >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 16) = make_uint4(
-                    e4m3x2_to_h2(u1.x & 0xffffu, hs), e4m3x2_to_h2(u1.x >> 16, hs),
-                    e4m3x2_to_h2(u1.y & 0xffffu, hs), e4m3x2_to_h2(u1.y >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 24) = make_uint4(
-                    e4m3x2_to_h2(u1.z & 0xffffu, hs), e4m3x2_to_h2(u1.z >> 16, hs),
-                    e4m3x2_to_h2(u1.w & 0xffffu, hs), e4m3x2_to_h2(u1.w >> 16, hs));
+                const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]) * 256.0f);
+                *reinterpret_cast<uint4*>(dst) = e4m3x16_to_h16(u0, hs);
+                *reinterpret_cast<uint4*>(dst + 8) = e4m3x16_to_h16_b(u0, hs);
+                *reinterpret_cast<uint4*>(dst + 16) = e4m3x16_to_h16(u1, hs);
+                *reinterpret_cast<uint4*>(dst + 24) = e4m3x16_to_h16_b(u1, hs);
             } else {
                 const uint4 z = make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4*>(dst) = z;
@@ -282,13 +277,13 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             if (r >= 0) {
                 const uint8_t* row = comp_base + (size_t) r * kCompRowBytes;
                 const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
-                const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
-                const __half2 hs0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
-                const __half2 hs1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
-                *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
-                *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
-                *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);
-                *reinterpret_cast<uint4*>(dst + 24) = fp4x8_to_h8(q.w, hs1);
+                const uint32_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
+                const __half2 sh = e4m3x2_scale(sc16);
+                const __half2 hs0 = __half2half2(__low2half(sh)), hs1 = __half2half2(__high2half(sh));
+                *reinterpret_cast<uint4*>(dst) = e2m1x8_to_h8(q.x, hs0);
+                *reinterpret_cast<uint4*>(dst + 8) = e2m1x8_to_h8(q.y, hs0);
+                *reinterpret_cast<uint4*>(dst + 16) = e2m1x8_to_h8(q.z, hs1);
+                *reinterpret_cast<uint4*>(dst + 24) = e2m1x8_to_h8(q.w, hs1);
             } else {
                 const uint4 z = make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4*>(dst) = z;
