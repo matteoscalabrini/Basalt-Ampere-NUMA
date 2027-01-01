@@ -1,12 +1,9 @@
-// src/kernels/cpu/mxfp4_avx2_rows.inc - MXFP4 expert rows against Q8_0 activations, several tokens at once, in 256-bit
-// lanes. Included by mxfp4_avx2.cpp (BASALT_MXFP4_VNNI 0) and mxfp4_avx2_vnni.cpp (BASALT_MXFP4_VNNI 1: vpdpbusd).
+// src/kernels/cpu/mxfp4_avx2_rows.inc - Exact MXFP4 multi-token expert rows in 256-bit AVX2 / AVX-VNNI.
+// Included by mxfp4_avx2.cpp (BASALT_MXFP4_VNNI 0) and mxfp4_avx2_vnni.cpp (BASALT_MXFP4_VNNI 1: vpdpbusd).
 //
 // Each pair of block_mxfp4 (64 values = 2 Q8_0 blocks) is decoded once for all NT tokens using unsigned weights
 // shifted by +12 (kvalues_mxfp4 + 12 in [0..24]) paired with a precomputed -12 * sum(y) four-wise seed per token block,
-// avoiding per-element sign flips. For multi-token calls (NT >= 2), even and odd blocks accumulate in separate passes
-// so only half as many accumulators are live at once while preserving the exact two-accumulator FMA order of
-// ggml_vec_dot_mxfp4_q8_0: same int32 sums per block, same d_y * e8m0_half scale, same (accum1, accum2) chains, and
-// same final hsum8(accum1 + accum2).
+// preserving the exact two-accumulator FMA order of ggml_vec_dot_mxfp4_q8_0 bit-for-bit.
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -37,17 +34,15 @@ constexpr int kMaxT = 8;
 constexpr int kMaxHalfBlks = kMaxT * kMaxN / (2 * QK_MXFP4);
 constexpr int kMaxFused2RowT = BASALT_MXFP4_VNNI ? 3 : 2;
 
-// The pool streams the rows from DRAM, so each row asks for its bytes this far ahead of the decode (in bytes).
+// Software prefetch lead distance (in bytes) when streaming weight rows from DRAM.
 constexpr int kPrefetchAhead = 2048;
 inline void row_ahead(const block_mxfp4* p) { _mm_prefetch((const char*) p + kPrefetchAhead, _MM_HINT_T0); }
 
-// Pre-unpacked Q8_0 block (32 values) per token: quantized bytes and -12 * four-wise byte sums.
 struct alignas(32) TokBlk {
     __m256i y;
     __m256i seed;
 };
 
-// Even blocks (2*ip) and odd blocks (2*ip + 1) sit in separate contiguous halves for sequential streaming.
 struct alignas(32) TokBuf {
     TokBlk even[kMaxHalfBlks];
     TokBlk odd[kMaxHalfBlks];
@@ -60,9 +55,17 @@ TokBuf* tok_buf() {
     return &buf;
 }
 
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
+#if defined(__GNUC__) || defined(__clang__)
+#define BASALT_FORCE_INLINE __attribute__((always_inline)) inline
+#define BASALT_NOINLINE __attribute__((noinline))
+#else
+#define BASALT_FORCE_INLINE inline
+#define BASALT_NOINLINE
+#endif
 
-inline float hsum8(__m256 x) {
+BASALT_FORCE_INLINE float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
+
+BASALT_FORCE_INLINE float hsum8(__m256 x) {
     __m128 res = _mm256_extractf128_ps(x, 1);
     res = _mm_add_ps(res, _mm256_castps256_ps128(x));
     res = _mm_add_ps(res, _mm_movehl_ps(res, res));
@@ -70,9 +73,17 @@ inline float hsum8(__m256 x) {
     return _mm_cvtss_f32(res);
 }
 
-inline __m256i decode_blk(const block_mxfp4* x, const __m256i values, const __m256i m4b, const __m256i nibble) {
+BASALT_FORCE_INLINE __m256i decode_blk(const block_mxfp4* x, const __m256i values, const __m256i m4b, const __m256i nibble) {
     const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) x->qs));
     return _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
+}
+
+BASALT_FORCE_INLINE __m256i dot32_u8s8(__m256i wu, __m256i y, __m256i aux) {
+#if BASALT_MXFP4_VNNI
+    return _mm256_dpbusd_avx_epi32(aux, wu, y);
+#else
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(wu, y), aux);
+#endif
 }
 
 // Layout-matched CPU view of GPU-produced block_q8_1 (36 bytes: fp16 d, fp16 s, 32 int8 qs).
@@ -114,57 +125,81 @@ inline void prep_tokens(const BlkT* const* y, int npairs, TokBuf* tb) {
     }
 }
 
-// Single-token (NT == 1): single sequential sweep over both blocks per pair, keeping all 2*R accumulators live.
+// Single-token exact dot (R = 1, 2, or 4): scalar locals prevent GCC -fstack-protector-strong dead stack stores.
 template <int R>
 inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf* tb, float (*res)[kMaxT]) {
+    static_assert(R == 1 || R == 2 || R == 4);
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
 #if !BASALT_MXFP4_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
-    const block_mxfp4* wp[R];
-    __m256 acc1[R], acc2[R];
-    for (int k = 0; k < R; ++k) {
-        wp[k] = w[k];
-        acc1[k] = acc2[k] = _mm256_setzero_ps();
-    }
+    const block_mxfp4* wp0 = w[0];
+    const block_mxfp4* wp1 = R >= 2 ? w[1] : nullptr;
+    const block_mxfp4* wp2 = R >= 4 ? w[2] : nullptr;
+    const block_mxfp4* wp3 = R >= 4 ? w[3] : nullptr;
+    __m256 a1_0 = _mm256_setzero_ps(), a2_0 = _mm256_setzero_ps();
+    __m256 a1_1 = _mm256_setzero_ps(), a2_1 = _mm256_setzero_ps();
+    __m256 a1_2 = _mm256_setzero_ps(), a2_2 = _mm256_setzero_ps();
+    __m256 a1_3 = _mm256_setzero_ps(), a2_3 = _mm256_setzero_ps();
+
     const TokBlk* tke = tb->even;
     const TokBlk* tko = tb->odd;
     const float* tde = tb->d_even;
     const float* tdo = tb->d_odd;
 
+    auto step = [&](const block_mxfp4* p, __m256i y, __m256i seed, __m256 dv, __m256& acc) {
+        const __m256i wu = decode_blk(p, values, m4b, nibble);
+        const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[p->e]);
+#if BASALT_MXFP4_VNNI
+        const __m256i q = _mm256_dpbusd_avx_epi32(seed, wu, y);
+#else
+        const __m256i q = _mm256_add_epi32(seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, y), ones));
+#endif
+        acc = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv), _mm256_cvtepi32_ps(q), acc);
+    };
+
     for (int ip = 0; ip < npairs; ++ip) {
+        // Explicit unrolled prefetches ensure every active row emits its own prefetcht0.
+        row_ahead(wp0);
+        if constexpr (R >= 2) row_ahead(wp1);
+        if constexpr (R >= 4) {
+            row_ahead(wp2);
+            row_ahead(wp3);
+        }
         const __m256i y0 = tke[ip].y;
         const __m256i seed0 = tke[ip].seed;
         const __m256 dv0 = _mm256_broadcast_ss(tde + ip);
-        for (int k = 0; k < R; ++k) row_ahead(wp[k]);
-        for (int k = 0; k < R; ++k) {
-            const __m256i wu = decode_blk(wp[k], values, m4b, nibble);
-            const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[wp[k]->e]);
-#if BASALT_MXFP4_VNNI
-            const __m256i p = _mm256_dpbusd_avx_epi32(seed0, wu, y0);
-#else
-            const __m256i p = _mm256_add_epi32(seed0, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, y0), ones));
-#endif
-            acc1[k] = _mm256_fmadd_ps(_mm256_mul_ps(dv0, sv), _mm256_cvtepi32_ps(p), acc1[k]);
+        step(wp0, y0, seed0, dv0, a1_0);
+        if constexpr (R >= 2) step(wp1, y0, seed0, dv0, a1_1);
+        if constexpr (R >= 4) {
+            step(wp2, y0, seed0, dv0, a1_2);
+            step(wp3, y0, seed0, dv0, a1_3);
         }
+
         const __m256i y1 = tko[ip].y;
         const __m256i seed1 = tko[ip].seed;
         const __m256 dv1 = _mm256_broadcast_ss(tdo + ip);
-        for (int k = 0; k < R; ++k) {
-            const __m256i wu = decode_blk(wp[k] + 1, values, m4b, nibble);
-            const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[wp[k][1].e]);
-#if BASALT_MXFP4_VNNI
-            const __m256i p = _mm256_dpbusd_avx_epi32(seed1, wu, y1);
-#else
-            const __m256i p = _mm256_add_epi32(seed1, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, y1), ones));
-#endif
-            acc2[k] = _mm256_fmadd_ps(_mm256_mul_ps(dv1, sv), _mm256_cvtepi32_ps(p), acc2[k]);
-            wp[k] += 2;
+        step(wp0 + 1, y1, seed1, dv1, a2_0);
+        wp0 += 2;
+        if constexpr (R >= 2) {
+            step(wp1 + 1, y1, seed1, dv1, a2_1);
+            wp1 += 2;
+        }
+        if constexpr (R >= 4) {
+            step(wp2 + 1, y1, seed1, dv1, a2_2);
+            step(wp3 + 1, y1, seed1, dv1, a2_3);
+            wp2 += 2;
+            wp3 += 2;
         }
     }
-    for (int k = 0; k < R; ++k) res[k][0] = hsum8(_mm256_add_ps(acc1[k], acc2[k]));
+    res[0][0] = hsum8(_mm256_add_ps(a1_0, a2_0));
+    if constexpr (R >= 2) res[1][0] = hsum8(_mm256_add_ps(a1_1, a2_1));
+    if constexpr (R >= 4) {
+        res[2][0] = hsum8(_mm256_add_ps(a1_2, a2_2));
+        res[3][0] = hsum8(_mm256_add_ps(a1_3, a2_3));
+    }
 }
 
 template <int NT>
@@ -175,41 +210,72 @@ inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, c
 #if !BASALT_MXFP4_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
-    __m256 a0[NT];
-    for (int t = 0; t < NT; ++t) a0[t] = _mm256_setzero_ps();
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps(), a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+
+    auto step_t = [&](int t, __m256i wu, __m256 sv, __m256& acc) {
+        const __m256 dv = _mm256_broadcast_ss(td + t);
+#if BASALT_MXFP4_VNNI
+        const __m256i q = _mm256_dpbusd_avx_epi32(tk[t].seed, wu, tk[t].y);
+#else
+        const __m256i q = _mm256_add_epi32(tk[t].seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, tk[t].y), ones));
+#endif
+        acc = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv), _mm256_cvtepi32_ps(q), acc);
+    };
 
     for (int ip = 0; ip < npairs; ++ip) {
         row_ahead(p0);
         const __m256i wu = decode_blk(p0, values, m4b, nibble);
         const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
-        for (int t = 0; t < NT; ++t) {
-            const __m256 dv = _mm256_broadcast_ss(td + t);
-#if BASALT_MXFP4_VNNI
-            const __m256i p = _mm256_dpbusd_avx_epi32(tk[t].seed, wu, tk[t].y);
-#else
-            const __m256i p =
-                _mm256_add_epi32(tk[t].seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, tk[t].y), ones));
-#endif
-            a0[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv), _mm256_cvtepi32_ps(p), a0[t]);
-        }
+        step_t(0, wu, sv, a0);
+        if constexpr (NT > 1) step_t(1, wu, sv, a1);
+        if constexpr (NT > 2) step_t(2, wu, sv, a2);
+        if constexpr (NT > 3) step_t(3, wu, sv, a3);
+        if constexpr (NT > 4) step_t(4, wu, sv, a4);
+        if constexpr (NT > 5) step_t(5, wu, sv, a5);
+        if constexpr (NT > 6) step_t(6, wu, sv, a6);
+        if constexpr (NT > 7) step_t(7, wu, sv, a7);
         p0 += 2;
         tk += NT;
         td += NT;
     }
-    for (int t = 0; t < NT; ++t) acc_out[t] = a0[t];
+    acc_out[0] = a0;
+    if constexpr (NT > 1) acc_out[1] = a1;
+    if constexpr (NT > 2) acc_out[2] = a2;
+    if constexpr (NT > 3) acc_out[3] = a3;
+    if constexpr (NT > 4) acc_out[4] = a4;
+    if constexpr (NT > 5) acc_out[5] = a5;
+    if constexpr (NT > 6) acc_out[6] = a6;
+    if constexpr (NT > 7) acc_out[7] = a7;
 }
 
 template <int NT>
 inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npairs, const TokBlk* tk, const float* td,
                           __m256 (*acc_out)[NT]) {
+    static_assert(NT >= 2 && NT <= 3);
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
 #if !BASALT_MXFP4_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
-    __m256 a0[NT], a1[NT];
-    for (int t = 0; t < NT; ++t) a0[t] = a1[t] = _mm256_setzero_ps();
+    __m256 a0_0 = _mm256_setzero_ps(), a0_1 = _mm256_setzero_ps(), a0_2 = _mm256_setzero_ps();
+    __m256 a1_0 = _mm256_setzero_ps(), a1_1 = _mm256_setzero_ps(), a1_2 = _mm256_setzero_ps();
+
+    auto step_t = [&](int t, __m256i wu0, __m256i wu1, __m256 sv0, __m256 sv1, __m256& r0, __m256& r1) {
+        const __m256i y = tk[t].y;
+        const __m256i seed = tk[t].seed;
+        const __m256 dv = _mm256_broadcast_ss(td + t);
+#if BASALT_MXFP4_VNNI
+        const __m256i q0 = _mm256_dpbusd_avx_epi32(seed, wu0, y);
+        const __m256i q1 = _mm256_dpbusd_avx_epi32(seed, wu1, y);
+#else
+        const __m256i q0 = _mm256_add_epi32(seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu0, y), ones));
+        const __m256i q1 = _mm256_add_epi32(seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu1, y), ones));
+#endif
+        r0 = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv0), _mm256_cvtepi32_ps(q0), r0);
+        r1 = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv1), _mm256_cvtepi32_ps(q1), r1);
+    };
 
     for (int ip = 0; ip < npairs; ++ip) {
         row_ahead(p0);
@@ -218,29 +284,17 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
         const __m256i wu1 = decode_blk(p1, values, m4b, nibble);
         const __m256 sv0 = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
         const __m256 sv1 = _mm256_broadcast_ss(&kE8m0Lut.v[p1->e]);
-        for (int t = 0; t < NT; ++t) {
-            const __m256i y = tk[t].y;
-            const __m256i seed = tk[t].seed;
-            const __m256 dv = _mm256_broadcast_ss(td + t);
-#if BASALT_MXFP4_VNNI
-            const __m256i q0 = _mm256_dpbusd_avx_epi32(seed, wu0, y);
-            const __m256i q1 = _mm256_dpbusd_avx_epi32(seed, wu1, y);
-#else
-            const __m256i q0 = _mm256_add_epi32(seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu0, y), ones));
-            const __m256i q1 = _mm256_add_epi32(seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu1, y), ones));
-#endif
-            a0[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv0), _mm256_cvtepi32_ps(q0), a0[t]);
-            a1[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv1), _mm256_cvtepi32_ps(q1), a1[t]);
-        }
+        step_t(0, wu0, wu1, sv0, sv1, a0_0, a1_0);
+        step_t(1, wu0, wu1, sv0, sv1, a0_1, a1_1);
+        if constexpr (NT > 2) step_t(2, wu0, wu1, sv0, sv1, a0_2, a1_2);
         p0 += 2;
         p1 += 2;
         tk += NT;
         td += NT;
     }
-    for (int t = 0; t < NT; ++t) {
-        acc_out[0][t] = a0[t];
-        acc_out[1][t] = a1[t];
-    }
+    acc_out[0][0] = a0_0; acc_out[1][0] = a1_0;
+    acc_out[0][1] = a0_1; acc_out[1][1] = a1_1;
+    if constexpr (NT > 2) { acc_out[0][2] = a0_2; acc_out[1][2] = a1_2; }
 }
 
 template <int NT>
@@ -256,8 +310,6 @@ inline void rows_dot_2(const block_mxfp4* w0, const block_mxfp4* w1, int npairs,
         for (int k = 0; k < 2; ++k)
             for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
     } else {
-        // Run both rows on the even half, then both on the odd half: zero accumulator spills in each 1-row pass
-        // while keeping the active token half hot in L1D across both rows.
         alignas(32) __m256 acc1[2][NT], acc2[2][NT];
         dot_half_1row<NT>(w0, npairs, tb->even, tb->d_even, acc1[0]);
         dot_half_1row<NT>(w1, npairs, tb->even, tb->d_even, acc1[1]);
@@ -364,633 +416,6 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     }
 }
 
-// ---- Factored-bias, L1D K-tiled single-pass MXFP4 kernel ----
-// Factors -12 * d_y * sum(y) out of the per-token inner loop into a single 8-lane FMA per weight block, cutting
-// per-token activation footprint in half (32B vs 64B), eliminating per-token vpaddd, and sweeping weight rows
-// contiguously in 64-block L1D tiles across 4 weight rows at a time.
-constexpr int kMaxBlks = kMaxN / QK_MXFP4;
-constexpr int kFastTileB = 64;
-
-struct alignas(32) TokBufFast {
-    __m256i y[kMaxT * kMaxBlks];
-    float d[kMaxT * kMaxBlks];
-    alignas(32) float bias[8 * kMaxBlks];
-    uint64_t tag = 0;
-    int nt = 0;
-    int nb = 0;
-    bool act_q8_1 = false;
-    const void* ptrs[kMaxT] = {};
-};
-
-// Per-token (d, bias) cache for gu_rows_fast within a single layer (prep_tag even & non-zero):
-// avoids repeating h2f + vpmaddubsw + vpmaddwd + horizontal reductions when multiple experts
-// in the same layer consume overlapping subsets of the window's T <= 32 activations.
-constexpr int kTokPrepCacheMax = 64;
-constexpr int kWidePanels = 4;
-constexpr int kWideMaxT = kWidePanels * kMaxT;  // 32 tokens per single weight stream
-struct TokPrepCache {
-    uint64_t tag = 0;
-    int nb = 0;
-    bool act_q8_1 = false;
-    int count = 0;
-    const void* ptr[kTokPrepCacheMax] = {};
-    float d[kTokPrepCacheMax][kMaxBlks];
-    float bias[kTokPrepCacheMax][kMaxBlks];
-};
-
-TokBufFast* tok_buf_fast_panel(int p) {
-    alignas(32) static thread_local TokBufFast bufs[kWidePanels];
-    return &bufs[p];
-}
-
-TokBufFast* tok_buf_fast() {
-    return tok_buf_fast_panel(0);
-}
-
-inline bool fast_wide_t_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("BASALT_MXFP4_WIDE_T");
-        return !e || e[0] != '0';
-    }();
-    return on;
-}
-
-TokPrepCache* tok_prep_cache() {
-    alignas(32) static thread_local TokPrepCache cache;
-    return &cache;
-}
-
-inline int fast_pf_mode() {
-    static const int mode = [] {
-        const char* e = std::getenv("BASALT_MXFP4_PF_MODE");
-        if (!e || !e[0]) return 1;  // default: _MM_HINT_T0
-        if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) return 0;
-        if (std::strcmp(e, "nta") == 0 || std::strcmp(e, "2") == 0) return 2;
-        if (std::strcmp(e, "t1") == 0 || std::strcmp(e, "3") == 0) return 3;
-        return 1;
-    }();
-    return mode;
-}
-
-inline int fast_pf_ahead() {
-    static const int ahead = [] {
-        const char* e = std::getenv("BASALT_MXFP4_PF_AHEAD");
-        if (!e || !e[0]) return kPrefetchAhead;
-        const int v = std::atoi(e);
-        if (v < 0) return 0;
-        return v > 8192 ? 8192 : v;
-    }();
-    return ahead;
-}
-
-template <int PfMode>
-inline void pf_fast_line(const void* p) {
-    if constexpr (PfMode == 1) _mm_prefetch((const char*) p, _MM_HINT_T0);
-    else if constexpr (PfMode == 2) _mm_prefetch((const char*) p, _MM_HINT_NTA);
-    else if constexpr (PfMode == 3) _mm_prefetch((const char*) p, _MM_HINT_T1);
-}
-
-template <int NT, typename BlkT>
-inline void prep_tokens_fast(const BlkT* const* y, int nb, TokBufFast* tb, uint64_t prep_tag, bool act_q8_1) {
-    if (prep_tag != 0 && tb->tag == prep_tag && tb->nt == NT && tb->nb == nb && tb->act_q8_1 == act_q8_1) {
-        bool same = true;
-        for (int t = 0; t < NT; ++t) {
-            if (tb->ptrs[t] != (const void*) y[t]) { same = false; break; }
-        }
-        if (same) return;
-    }
-
-    const bool use_tok_cache = (prep_tag != 0) && ((prep_tag & 1ull) == 0ull);
-    int cslot[NT];
-    bool chit[NT];
-    TokPrepCache* pc = nullptr;
-    if (use_tok_cache) {
-        pc = tok_prep_cache();
-        if (pc->tag != prep_tag || pc->nb != nb || pc->act_q8_1 != act_q8_1) {
-            pc->tag = prep_tag;
-            pc->nb = nb;
-            pc->act_q8_1 = act_q8_1;
-            pc->count = 0;
-        }
-        for (int t = 0; t < NT; ++t) {
-            const void* p = (const void*) y[t];
-            int found = -1;
-            for (int c = 0; c < pc->count; ++c) {
-                if (pc->ptr[c] == p) { found = c; break; }
-            }
-            if (found >= 0) {
-                chit[t] = true;
-                cslot[t] = found;
-            } else {
-                chit[t] = false;
-                if (pc->count < kTokPrepCacheMax) {
-                    const int s = pc->count++;
-                    pc->ptr[s] = p;
-                    cslot[t] = s;
-                } else {
-                    cslot[t] = -1;
-                }
-            }
-        }
-    } else {
-        for (int t = 0; t < NT; ++t) { chit[t] = false; cslot[t] = -1; }
-    }
-
-    const __m256i bias12 = _mm256_set1_epi8(12);
-#if BASALT_MXFP4_VNNI
-    const __m256i zero = _mm256_setzero_si256();
-#else
-    const __m256i neg_ones = _mm256_set1_epi16(-1);
-#endif
-    for (int b = 0; b < nb; ++b) {
-        __m256i* dy = tb->y + (size_t) b * NT;
-        float* fd = tb->d + (size_t) b * NT;
-        float* fb = tb->bias + (size_t) b * 8;
-        for (int t = 0; t < NT; ++t) {
-            const __m256i q = _mm256_loadu_si256((const __m256i*) y[t][b].qs);
-            dy[t] = q;
-            if (chit[t]) {
-                const int s = cslot[t];
-                fd[t] = pc->d[s][b];
-                fb[t] = pc->bias[s][b];
-                continue;
-            }
-            const float dv = h2f(y[t][b].d);
-            fd[t] = dv;
-#if BASALT_MXFP4_VNNI
-            const __m256i s8 = _mm256_sub_epi32(zero, _mm256_dpbusd_avx_epi32(zero, bias12, q));
-#else
-            const __m256i s8 = _mm256_madd_epi16(_mm256_maddubs_epi16(bias12, q), neg_ones);
-#endif
-            const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s8), _mm256_extracti128_si256(s8, 1));
-            const __m128i s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
-            const __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(0, 1, 0, 1)));
-            const float bv = (float) _mm_cvtsi128_si32(s1) * dv;
-            fb[t] = bv;
-            if (cslot[t] >= 0) {
-                const int s = cslot[t];
-                pc->d[s][b] = dv;
-                pc->bias[s][b] = bv;
-            }
-        }
-        for (int t = NT; t < 8; ++t) fb[t] = 0.0f;
-    }
-
-    tb->tag = prep_tag;
-    tb->nt = NT;
-    tb->nb = nb;
-    tb->act_q8_1 = act_q8_1;
-    for (int t = 0; t < NT; ++t) tb->ptrs[t] = (const void*) y[t];
-}
-
-template <int R, int PfMode>
-inline void fast_dot_1tok(const block_mxfp4* const* w, int nb, const TokBufFast* tb, float (*res)[kMaxT], int ahead) {
-    const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
-    const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
-#if BASALT_MXFP4_VNNI
-    const __m256i zero = _mm256_setzero_si256();
-#else
-    const __m256i ones = _mm256_set1_epi16(1);
-#endif
-    const block_mxfp4* wp[R];
-    __m256 acc[R];
-    float bsum[R];
-    for (int k = 0; k < R; ++k) {
-        wp[k] = w[k];
-        acc[k] = _mm256_setzero_ps();
-        bsum[k] = 0.0f;
-    }
-    const __m256i* ty = tb->y;
-    const float* td = tb->d;
-    const float* tb_bias = tb->bias;
-    for (int b = 0; b < nb; ++b) {
-        if constexpr (PfMode != 0) {
-            if ((b & 3) == 0) {
-                for (int k = 0; k < R; ++k) pf_fast_line<PfMode>((const char*) wp[k] + ahead);
-            }
-        }
-        const __m256i y = ty[b];
-        const __m256 dv = _mm256_broadcast_ss(td + b);
-        const float bf = tb_bias[(size_t) b * 8];
-        for (int k = 0; k < R; ++k) {
-            const __m256i wu = decode_blk(wp[k], values, m4b, nibble);
-            const float sf = kE8m0Lut.v[wp[k]->e];
-            const __m256 sv = _mm256_set1_ps(sf);
-            bsum[k] = std::fmaf(sf, bf, bsum[k]);
-#if BASALT_MXFP4_VNNI
-            const __m256i p = _mm256_dpbusd_avx_epi32(zero, wu, y);
-#else
-            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, y), ones);
-#endif
-            acc[k] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv), _mm256_cvtepi32_ps(p), acc[k]);
-            ++wp[k];
-        }
-    }
-    for (int k = 0; k < R; ++k) res[k][0] = hsum8(acc[k]) + bsum[k];
-}
-
-template <int NT, int PfMode>
-inline void fast_tile_1row(const block_mxfp4* p0, int len, const __m256i* ty, const float* td, const float* tb_bias,
-                           __m256* acc_io, __m256& bacc_io, int ahead) {
-    const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
-    const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
-#if BASALT_MXFP4_VNNI
-    const __m256i zero = _mm256_setzero_si256();
-#else
-    const __m256i ones = _mm256_set1_epi16(1);
-#endif
-    __m256 a0[NT];
-    for (int t = 0; t < NT; ++t) a0[t] = acc_io[t];
-    __m256 bacc = bacc_io;
-
-    for (int b = 0; b < len; ++b) {
-        if constexpr (PfMode != 0) {
-            if ((b & 3) == 0) pf_fast_line<PfMode>((const char*) p0 + ahead);
-        }
-        const __m256i wu = decode_blk(p0, values, m4b, nibble);
-        const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
-        bacc = _mm256_fmadd_ps(sv, _mm256_load_ps(tb_bias), bacc);
-        for (int t = 0; t < NT; ++t) {
-            const __m256 dv = _mm256_broadcast_ss(td + t);
-#if BASALT_MXFP4_VNNI
-            const __m256i p = _mm256_dpbusd_avx_epi32(zero, wu, ty[t]);
-#else
-            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, ty[t]), ones);
-#endif
-            a0[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv), _mm256_cvtepi32_ps(p), a0[t]);
-        }
-        ++p0;
-        ty += NT;
-        td += NT;
-        tb_bias += 8;
-    }
-    for (int t = 0; t < NT; ++t) acc_io[t] = a0[t];
-    bacc_io = bacc;
-}
-
-template <int NT, int PfMode>
-inline void fast_tile_2row(const block_mxfp4* p0, const block_mxfp4* p1, int len, const __m256i* ty, const float* td,
-                           const float* tb_bias, __m256* acc0_io, __m256* acc1_io, __m256& bacc0_io,
-                           __m256& bacc1_io, int ahead) {
-    const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
-    const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
-#if BASALT_MXFP4_VNNI
-    const __m256i zero = _mm256_setzero_si256();
-#else
-    const __m256i ones = _mm256_set1_epi16(1);
-#endif
-    __m256 a0[NT], a1[NT];
-    for (int t = 0; t < NT; ++t) {
-        a0[t] = acc0_io[t];
-        a1[t] = acc1_io[t];
-    }
-    __m256 b0 = bacc0_io;
-    __m256 b1 = bacc1_io;
-
-    for (int b = 0; b < len; ++b) {
-        if constexpr (PfMode != 0) {
-            if ((b & 3) == 0) {
-                pf_fast_line<PfMode>((const char*) p0 + ahead);
-                pf_fast_line<PfMode>((const char*) p1 + ahead);
-            }
-        }
-        const __m256i wu0 = decode_blk(p0, values, m4b, nibble);
-        const __m256i wu1 = decode_blk(p1, values, m4b, nibble);
-        const __m256 sv0 = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
-        const __m256 sv1 = _mm256_broadcast_ss(&kE8m0Lut.v[p1->e]);
-        const __m256 bv = _mm256_load_ps(tb_bias);
-        b0 = _mm256_fmadd_ps(sv0, bv, b0);
-        b1 = _mm256_fmadd_ps(sv1, bv, b1);
-        for (int t = 0; t < NT; ++t) {
-            const __m256i y = ty[t];
-            const __m256 dv = _mm256_broadcast_ss(td + t);
-#if BASALT_MXFP4_VNNI
-            const __m256i q0 = _mm256_dpbusd_avx_epi32(zero, wu0, y);
-            const __m256i q1 = _mm256_dpbusd_avx_epi32(zero, wu1, y);
-#else
-            const __m256i q0 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu0, y), ones);
-            const __m256i q1 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu1, y), ones);
-#endif
-            a0[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv0), _mm256_cvtepi32_ps(q0), a0[t]);
-            a1[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv1), _mm256_cvtepi32_ps(q1), a1[t]);
-        }
-        ++p0;
-        ++p1;
-        ty += NT;
-        td += NT;
-        tb_bias += 8;
-    }
-    for (int t = 0; t < NT; ++t) {
-        acc0_io[t] = a0[t];
-        acc1_io[t] = a1[t];
-    }
-    bacc0_io = b0;
-    bacc1_io = b1;
-}
-
-template <int R, int NT, int PfMode>
-inline void fast_dot_rows_pf(const block_mxfp4* const* w, int nb, const TokBufFast* tb, float (*res)[kMaxT], int ahead) {
-    if constexpr (NT == 1) {
-        fast_dot_1tok<R, PfMode>(w, nb, tb, res, ahead);
-        return;
-    }
-    constexpr int kFuse2MaxT = BASALT_MXFP4_VNNI ? 3 : 2;
-    alignas(32) __m256 acc[R][NT];
-    alignas(32) __m256 bacc[R];
-    for (int k = 0; k < R; ++k) {
-        bacc[k] = _mm256_setzero_ps();
-        for (int t = 0; t < NT; ++t) acc[k][t] = _mm256_setzero_ps();
-    }
-    const int step = (nb * NT <= 640) ? nb : kFastTileB;
-    for (int b0 = 0; b0 < nb; b0 += step) {
-        const int len = (nb - b0 < step) ? (nb - b0) : step;
-        const __m256i* ty = tb->y + (size_t) b0 * NT;
-        const float* td = tb->d + (size_t) b0 * NT;
-        const float* tb_bias = tb->bias + (size_t) b0 * 8;
-        if constexpr (NT <= kFuse2MaxT && R >= 2) {
-            for (int k = 0; k < R; k += 2) {
-                if constexpr (PfMode != 0) {
-                    if (k + 2 < R) {
-                        pf_fast_line<PfMode>(w[k + 2] + b0);
-                        pf_fast_line<PfMode>(w[k + 3] + b0);
-                    }
-                }
-                fast_tile_2row<NT, PfMode>(w[k] + b0, w[k + 1] + b0, len, ty, td, tb_bias, acc[k], acc[k + 1], bacc[k],
-                                           bacc[k + 1], ahead);
-            }
-        } else {
-            for (int k = 0; k < R; ++k) {
-                if constexpr (PfMode != 0) {
-                    const block_mxfp4* nxt =
-                        (k + 1 < R) ? (w[k + 1] + b0) : ((b0 + step < nb) ? (w[0] + b0 + step) : nullptr);
-                    if (nxt) {
-                        pf_fast_line<PfMode>(nxt);
-                        pf_fast_line<PfMode>((const char*) nxt + 64);
-                    }
-                }
-                fast_tile_1row<NT, PfMode>(w[k] + b0, len, ty, td, tb_bias, acc[k], bacc[k], ahead);
-            }
-        }
-    }
-    for (int k = 0; k < R; ++k) {
-        alignas(32) float bs[8];
-        _mm256_store_ps(bs, bacc[k]);
-        for (int t = 0; t < NT; ++t) res[k][t] = hsum8(acc[k][t]) + bs[t];
-    }
-}
-
-template <int R, int NT>
-inline void fast_dot_rows(const block_mxfp4* const* w, int nb, const TokBufFast* tb, float (*res)[kMaxT], int pf_mode,
-                          int ahead) {
-    switch (pf_mode) {
-        case 1: fast_dot_rows_pf<R, NT, 1>(w, nb, tb, res, ahead); break;
-        case 2: fast_dot_rows_pf<R, NT, 2>(w, nb, tb, res, ahead); break;
-        case 3: fast_dot_rows_pf<R, NT, 3>(w, nb, tb, res, ahead); break;
-        default: fast_dot_rows_pf<R, NT, 0>(w, nb, tb, res, 0); break;
-    }
-}
-
-// Wide-nt L1D weight-reuse tile: processes R<=4 rows across np<=4 panels of up to 8 tokens while
-// those R rows of raw MXFP4 blocks (<= 4 * 160 * 17 = 10.9 KiB) stay resident in L1D after panel 0
-// streams them from DRAM. Avoids 2-4x DRAM/L2 weight re-reads and reuses the tuned 1-tok/2-row/8-tok
-// fast_dot_rows kernels with zero wu_tile stack stores and bitwise-identical per-token FMA order.
-template <int R>
-inline void fast_dot_rows_wide(const block_mxfp4* const* w, int nb, int nt, const TokBufFast* const* panels,
-                               float (*res)[kWideMaxT], int pf_mode, int ahead) {
-    const int np = (nt + kMaxT - 1) / kMaxT;
-    float tmp[R][kMaxT];
-    for (int p = 0; p < np; ++p) {
-        const int t0 = p * kMaxT;
-        const int kp = (nt - t0 < kMaxT) ? (nt - t0) : kMaxT;
-        const int pm = (p == 0) ? pf_mode : 0;
-        const int ah = (p == 0) ? ahead : 0;
-        switch (kp) {
-            case 1: fast_dot_rows<R, 1>(w, nb, panels[p], tmp, pm, ah); break;
-            case 2: fast_dot_rows<R, 2>(w, nb, panels[p], tmp, pm, ah); break;
-            case 3: fast_dot_rows<R, 3>(w, nb, panels[p], tmp, pm, ah); break;
-            case 4: fast_dot_rows<R, 4>(w, nb, panels[p], tmp, pm, ah); break;
-            case 5: fast_dot_rows<R, 5>(w, nb, panels[p], tmp, pm, ah); break;
-            case 6: fast_dot_rows<R, 6>(w, nb, panels[p], tmp, pm, ah); break;
-            case 7: fast_dot_rows<R, 7>(w, nb, panels[p], tmp, pm, ah); break;
-            default: fast_dot_rows<R, 8>(w, nb, panels[p], tmp, pm, ah); break;
-        }
-        for (int k = 0; k < R; ++k)
-            for (int t = 0; t < kp; ++t) res[k][t0 + t] = tmp[k][t];
-    }
-}
-
-inline void prep_panel_dyn(int kp, const void* const* act, int nb, TokBufFast* tb, uint64_t prep_tag, bool act_q8_1) {
-    auto go = [&](auto tag_type) {
-        using BlkT = decltype(tag_type);
-        const BlkT* y[kMaxT];
-        for (int t = 0; t < kp; ++t) y[t] = (const BlkT*) act[t];
-        switch (kp) {
-            case 1: prep_tokens_fast<1>(y, nb, tb, prep_tag, act_q8_1); break;
-            case 2: prep_tokens_fast<2>(y, nb, tb, prep_tag, act_q8_1); break;
-            case 3: prep_tokens_fast<3>(y, nb, tb, prep_tag, act_q8_1); break;
-            case 4: prep_tokens_fast<4>(y, nb, tb, prep_tag, act_q8_1); break;
-            case 5: prep_tokens_fast<5>(y, nb, tb, prep_tag, act_q8_1); break;
-            case 6: prep_tokens_fast<6>(y, nb, tb, prep_tag, act_q8_1); break;
-            case 7: prep_tokens_fast<7>(y, nb, tb, prep_tag, act_q8_1); break;
-            default: prep_tokens_fast<8>(y, nb, tb, prep_tag, act_q8_1); break;
-        }
-    };
-    if (act_q8_1) go(CpuQ81Blk{});
-    else go(block_q8_0{});
-}
-
-void gu_rows_fast_wide(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                       const void* const* act, int nt, float* const* ff, int r0, int r1, bool act_q8_1,
-                       uint64_t prep_tag) {
-    const int nb = n / QK_MXFP4;
-    const int np = (nt + kMaxT - 1) / kMaxT;
-    const TokBufFast* panels[kWidePanels];
-    for (int p = 0; p < np; ++p) {
-        const int t0 = p * kMaxT;
-        const int kp = (nt - t0 < kMaxT) ? (nt - t0) : kMaxT;
-        TokBufFast* tb = tok_buf_fast_panel(p);
-        prep_panel_dyn(kp, act + t0, nb, tb, prep_tag, act_q8_1);
-        panels[p] = tb;
-    }
-    const int pf_mode = fast_pf_mode();
-    const int ahead = fast_pf_ahead();
-    int r = r0;
-    float res4[4][kWideMaxT];
-    for (; r + 2 <= r1; r += 2) {
-        const block_mxfp4* w4[4] = {
-            (const block_mxfp4*) (blob + (size_t) r * gu_row),
-            (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row),
-            (const block_mxfp4*) (blob + (size_t) (r + 1) * gu_row),
-            (const block_mxfp4*) (blob + up_off + (size_t) (r + 1) * gu_row),
-        };
-        fast_dot_rows_wide<4>(w4, nb, nt, panels, res4, pf_mode, ahead);
-        for (int t = 0; t < nt; ++t) {
-            ff[t][r] = swiglu(glu, res4[0][t], res4[1][t]);
-            ff[t][r + 1] = swiglu(glu, res4[2][t], res4[3][t]);
-        }
-    }
-    if (r < r1) {
-        float res2[2][kWideMaxT];
-        const block_mxfp4* w2[2] = {
-            (const block_mxfp4*) (blob + (size_t) r * gu_row),
-            (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row),
-        };
-        fast_dot_rows_wide<2>(w2, nb, nt, panels, res2, pf_mode, ahead);
-        for (int t = 0; t < nt; ++t) ff[t][r] = swiglu(glu, res2[0][t], res2[1][t]);
-    }
-}
-
-void down_rows_fast_wide(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, int nt,
-                         float* const* out, int r0, int r1, bool act_q8_1, uint64_t prep_tag) {
-    const int nb = n / QK_MXFP4;
-    const int np = (nt + kMaxT - 1) / kMaxT;
-    const TokBufFast* panels[kWidePanels];
-    for (int p = 0; p < np; ++p) {
-        const int t0 = p * kMaxT;
-        const int kp = (nt - t0 < kMaxT) ? (nt - t0) : kMaxT;
-        TokBufFast* tb = tok_buf_fast_panel(p);
-        prep_panel_dyn(kp, act + t0, nb, tb, prep_tag, act_q8_1);
-        panels[p] = tb;
-    }
-    const int pf_mode = fast_pf_mode();
-    const int ahead = fast_pf_ahead();
-    int r = r0;
-    float res4[4][kWideMaxT];
-    for (; r + 4 <= r1; r += 4) {
-        const block_mxfp4* w4[4] = {
-            (const block_mxfp4*) (w0 + (size_t) r * row_bytes),
-            (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes),
-            (const block_mxfp4*) (w0 + (size_t) (r + 2) * row_bytes),
-            (const block_mxfp4*) (w0 + (size_t) (r + 3) * row_bytes),
-        };
-        fast_dot_rows_wide<4>(w4, nb, nt, panels, res4, pf_mode, ahead);
-        for (int t = 0; t < nt; ++t) {
-            out[t][r] = res4[0][t];
-            out[t][r + 1] = res4[1][t];
-            out[t][r + 2] = res4[2][t];
-            out[t][r + 3] = res4[3][t];
-        }
-    }
-    if (r + 2 <= r1) {
-        float res2[2][kWideMaxT];
-        const block_mxfp4* w2[2] = {
-            (const block_mxfp4*) (w0 + (size_t) r * row_bytes),
-            (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes),
-        };
-        fast_dot_rows_wide<2>(w2, nb, nt, panels, res2, pf_mode, ahead);
-        for (int t = 0; t < nt; ++t) {
-            out[t][r] = res2[0][t];
-            out[t][r + 1] = res2[1][t];
-        }
-        r += 2;
-    }
-    if (r < r1) {
-        float res1[1][kWideMaxT];
-        const block_mxfp4* w1[1] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes)};
-        fast_dot_rows_wide<1>(w1, nb, nt, panels, res1, pf_mode, ahead);
-        for (int t = 0; t < nt; ++t) out[t][r] = res1[0][t];
-    }
-}
-
-template <int NT>
-void gu_rows_fast(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu, const void* const* act,
-                  float* const* ff, int r0, int r1, bool act_q8_1, uint64_t prep_tag) {
-    const int nb = n / QK_MXFP4;
-    TokBufFast* tb = tok_buf_fast();
-    if (act_q8_1) {
-        const CpuQ81Blk* y[NT];
-        for (int t = 0; t < NT; ++t) y[t] = (const CpuQ81Blk*) act[t];
-        prep_tokens_fast<NT>(y, nb, tb, prep_tag, true);
-    } else {
-        const block_q8_0* y[NT];
-        for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
-        prep_tokens_fast<NT>(y, nb, tb, prep_tag, false);
-    }
-    const int pf_mode = fast_pf_mode();
-    const int ahead = fast_pf_ahead();
-    int r = r0;
-    float res4[4][kMaxT];
-    for (; r + 2 <= r1; r += 2) {
-        const block_mxfp4* w4[4] = {
-            (const block_mxfp4*) (blob + (size_t) r * gu_row),
-            (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row),
-            (const block_mxfp4*) (blob + (size_t) (r + 1) * gu_row),
-            (const block_mxfp4*) (blob + up_off + (size_t) (r + 1) * gu_row),
-        };
-        fast_dot_rows<4, NT>(w4, nb, tb, res4, pf_mode, ahead);
-        for (int t = 0; t < NT; ++t) {
-            ff[t][r] = swiglu(glu, res4[0][t], res4[1][t]);
-            ff[t][r + 1] = swiglu(glu, res4[2][t], res4[3][t]);
-        }
-    }
-    if (r < r1) {
-        float res2[2][kMaxT];
-        const block_mxfp4* w2[2] = {
-            (const block_mxfp4*) (blob + (size_t) r * gu_row),
-            (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row),
-        };
-        fast_dot_rows<2, NT>(w2, nb, tb, res2, pf_mode, ahead);
-        for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, res2[0][t], res2[1][t]);
-    }
-}
-
-template <int NT>
-void down_rows_fast(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
-                    int r1, bool act_q8_1, uint64_t prep_tag) {
-    const int nb = n / QK_MXFP4;
-    TokBufFast* tb = tok_buf_fast();
-    if (act_q8_1) {
-        const CpuQ81Blk* y[NT];
-        for (int t = 0; t < NT; ++t) y[t] = (const CpuQ81Blk*) act[t];
-        prep_tokens_fast<NT>(y, nb, tb, prep_tag, true);
-    } else {
-        const block_q8_0* y[NT];
-        for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
-        prep_tokens_fast<NT>(y, nb, tb, prep_tag, false);
-    }
-    const int pf_mode = fast_pf_mode();
-    const int ahead = fast_pf_ahead();
-    int r = r0;
-    float res4[4][kMaxT];
-    for (; r + 4 <= r1; r += 4) {
-        const block_mxfp4* w4[4] = {
-            (const block_mxfp4*) (w0 + (size_t) r * row_bytes),
-            (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes),
-            (const block_mxfp4*) (w0 + (size_t) (r + 2) * row_bytes),
-            (const block_mxfp4*) (w0 + (size_t) (r + 3) * row_bytes),
-        };
-        fast_dot_rows<4, NT>(w4, nb, tb, res4, pf_mode, ahead);
-        for (int t = 0; t < NT; ++t) {
-            out[t][r] = res4[0][t];
-            out[t][r + 1] = res4[1][t];
-            out[t][r + 2] = res4[2][t];
-            out[t][r + 3] = res4[3][t];
-        }
-    }
-    if (r + 2 <= r1) {
-        float res2[2][kMaxT];
-        const block_mxfp4* w2[2] = {
-            (const block_mxfp4*) (w0 + (size_t) r * row_bytes),
-            (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes),
-        };
-        fast_dot_rows<2, NT>(w2, nb, tb, res2, pf_mode, ahead);
-        for (int t = 0; t < NT; ++t) {
-            out[t][r] = res2[0][t];
-            out[t][r + 1] = res2[1][t];
-        }
-        r += 2;
-    }
-    if (r < r1) {
-        float res1[1][kMaxT];
-        const block_mxfp4* w1[1] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes)};
-        fast_dot_rows<1, NT>(w1, nb, tb, res1, pf_mode, ahead);
-        for (int t = 0; t < NT; ++t) out[t][r] = res1[0][t];
-    }
-}
-
 }  // namespace
 
 void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
@@ -1030,92 +455,6 @@ void BASALT_MXFP4_EXPORT(mxfp4_256_down_rows)(const uint8_t* w, size_t row_bytes
             case 6: down_rows<6>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
             case 7: down_rows<7>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
             case 8: down_rows<8>(w, row_bytes, n, a, o, r0, r1, act_q8_1); break;
-        }
-    }
-}
-
-void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows_fast)(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
-                                                 const SwiGlu& glu, const void* const* act, int nt, float* const* ff,
-                                                 int r0, int r1, bool act_q8_1, uint64_t prep_tag) {
-    if (nt <= 0 || r0 >= r1) return;
-    if (nt > kMaxT && fast_wide_t_enabled()) {
-        for (int t0 = 0; t0 < nt; t0 += kWideMaxT) {
-            const int k = nt - t0 < kWideMaxT ? nt - t0 : kWideMaxT;
-            if (k > kMaxT) {
-                gu_rows_fast_wide(blob, gu_row, up_off, n, glu, act + t0, k, ff + t0, r0, r1, act_q8_1, prep_tag);
-            } else {
-                const void* const* a = act + t0;
-                float* const* o = ff + t0;
-                switch (k) {
-                    case 1: gu_rows_fast<1>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 2: gu_rows_fast<2>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 3: gu_rows_fast<3>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 4: gu_rows_fast<4>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 5: gu_rows_fast<5>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 6: gu_rows_fast<6>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 7: gu_rows_fast<7>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 8: gu_rows_fast<8>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-                }
-            }
-        }
-        return;
-    }
-    for (int t0 = 0; t0 < nt; t0 += kMaxT) {
-        const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
-        const void* const* a = act + t0;
-        float* const* o = ff + t0;
-        switch (k) {
-            case 1: gu_rows_fast<1>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 2: gu_rows_fast<2>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 3: gu_rows_fast<3>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 4: gu_rows_fast<4>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 5: gu_rows_fast<5>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 6: gu_rows_fast<6>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 7: gu_rows_fast<7>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 8: gu_rows_fast<8>(blob, gu_row, up_off, n, glu, a, o, r0, r1, act_q8_1, prep_tag); break;
-        }
-    }
-}
-
-void BASALT_MXFP4_EXPORT(mxfp4_256_down_rows_fast)(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
-                                                   int nt, float* const* out, int r0, int r1, bool act_q8_1,
-                                                   uint64_t prep_tag) {
-    if (nt <= 0 || r0 >= r1) return;
-    if (nt > kMaxT && fast_wide_t_enabled()) {
-        for (int t0 = 0; t0 < nt; t0 += kWideMaxT) {
-            const int k = nt - t0 < kWideMaxT ? nt - t0 : kWideMaxT;
-            if (k > kMaxT) {
-                down_rows_fast_wide(w, row_bytes, n, act + t0, k, out + t0, r0, r1, act_q8_1, prep_tag);
-            } else {
-                const void* const* a = act + t0;
-                float* const* o = out + t0;
-                switch (k) {
-                    case 1: down_rows_fast<1>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 2: down_rows_fast<2>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 3: down_rows_fast<3>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 4: down_rows_fast<4>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 5: down_rows_fast<5>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 6: down_rows_fast<6>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 7: down_rows_fast<7>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-                    case 8: down_rows_fast<8>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-                }
-            }
-        }
-        return;
-    }
-    for (int t0 = 0; t0 < nt; t0 += kMaxT) {
-        const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
-        const void* const* a = act + t0;
-        float* const* o = out + t0;
-        switch (k) {
-            case 1: down_rows_fast<1>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 2: down_rows_fast<2>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 3: down_rows_fast<3>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 4: down_rows_fast<4>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 5: down_rows_fast<5>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 6: down_rows_fast<6>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 7: down_rows_fast<7>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
-            case 8: down_rows_fast<8>(w, row_bytes, n, a, o, r0, r1, act_q8_1, prep_tag); break;
         }
     }
 }

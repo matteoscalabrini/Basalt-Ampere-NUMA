@@ -17,6 +17,7 @@
 #define BASALT_MXFP4_VNNI 0
 #define BASALT_MXFP4_EXPORT(name) name##_base
 #include "mxfp4_avx2_rows.inc"
+#include "mxfp4_avx2_fast.inc"
 
 namespace basalt::kernels::cpu {
 
@@ -56,6 +57,68 @@ void mxfp4_256_down_rows_fast(const uint8_t* w, size_t row_bytes, int n, const v
     static const bool vnni = cpu_avxvnni_ok();
     if (vnni) mxfp4_256_down_rows_fast_vnni(w, row_bytes, n, act, nt, out, r0, r1, act_q8_1, prep_tag);
     else mxfp4_256_down_rows_fast_base(w, row_bytes, n, act, nt, out, r0, r1, act_q8_1, prep_tag);
+}
+
+
+void mxfp4_256_quant_pack_q8_0(const float* const* h, int panel_nt, int b0, int n_blocks,
+                               void* y_base, Mxfp4FastBlkMeta* meta_base) {
+    if (panel_nt <= 0 || n_blocks <= 0) return;
+    __m256i* y_out = (__m256i*) y_base;
+    const __m256 sign_bit = _mm256_set1_ps(-0.0f);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (int ib = 0; ib < n_blocks; ++ib) {
+        const int b = b0 + ib;
+        __m256i* dy = y_out + (size_t) b * (size_t) panel_nt;
+        Mxfp4FastBlkMeta& m = meta_base[b];
+        for (int t = 0; t < panel_nt; ++t) {
+            const float* x = h[t] + (size_t) ib * 32u;
+            __m256 v0 = _mm256_loadu_ps(x);
+            __m256 v1 = _mm256_loadu_ps(x + 8);
+            __m256 v2 = _mm256_loadu_ps(x + 16);
+            __m256 v3 = _mm256_loadu_ps(x + 24);
+            __m256 am = _mm256_andnot_ps(sign_bit, v0);
+            am = _mm256_max_ps(am, _mm256_andnot_ps(sign_bit, v1));
+            am = _mm256_max_ps(am, _mm256_andnot_ps(sign_bit, v2));
+            am = _mm256_max_ps(am, _mm256_andnot_ps(sign_bit, v3));
+            __m128 m4 = _mm_max_ps(_mm256_extractf128_ps(am, 1), _mm256_castps256_ps128(am));
+            m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+            m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
+            const float max_s = _mm_cvtss_f32(m4);
+            const float d = max_s / 127.0f;
+            // Exact FP16 roundtrip matching GGML_CPU_FP32_TO_FP16 + h2f.
+            const __m128i dh = _mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT);
+            m.d[t] = _mm_cvtss_f32(_mm_cvtph_ps(dh));
+            const float id = (max_s != 0.0f) ? (127.0f / max_s) : 0.0f;
+            const __m256 mul = _mm256_set1_ps(id);
+            const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, mul), _MM_ROUND_NEAREST));
+            const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, mul), _MM_ROUND_NEAREST));
+            const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, mul), _MM_ROUND_NEAREST));
+            const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, mul), _MM_ROUND_NEAREST));
+            // Sum all 32 int32 quantized values directly in registers -> seed = -12 * sum(qs).
+            const __m256i s8 = _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3));
+            const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s8), _mm256_extracti128_si256(s8, 1));
+            const __m128i s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
+            const __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, _MM_SHUFFLE(0, 1, 0, 1)));
+            m.seed[t] = -12 * _mm_cvtsi128_si32(s1);
+            const __m256i p01 = _mm256_packs_epi32(i0, i1);
+            const __m256i p23 = _mm256_packs_epi32(i2, i3);
+            const __m256i q = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+            _mm256_store_si256(dy + t, q);
+        }
+        for (int t = panel_nt; t < 8; ++t) {
+            m.d[t] = 0.0f;
+            m.seed[t] = 0;
+        }
+    }
+}
+
+void mxfp4_256_down_rows_fast_prepped(const uint8_t* w, size_t row_bytes, int n,
+                                      const Mxfp4FastPanelView* panels, int n_panels, int total_nt,
+                                      float* const* out, int r0, int r1) {
+    if (total_nt <= 0 || n_panels <= 0 || r0 >= r1) return;
+    static const bool vnni = cpu_avxvnni_ok();
+    if (vnni) mxfp4_256_down_rows_fast_prepped_vnni(w, row_bytes, n, panels, n_panels, total_nt, out, r0, r1);
+    else mxfp4_256_down_rows_fast_prepped_base(w, row_bytes, n, panels, n_panels, total_nt, out, r0, r1);
 }
 
 // Column-major sparse W_down. Keep the AVX-512 order of FP32 FMAs within a group and across its half-scales.

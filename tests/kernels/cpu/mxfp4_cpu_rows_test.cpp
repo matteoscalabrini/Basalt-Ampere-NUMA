@@ -723,6 +723,64 @@ int main(int argc, char** argv) {
         std::printf("  wide_nt_avx2 (nt=9..32, H=%d, FF=%d, Q8_0+Q8_1): bit_diff=%d\n", H, FF, wide_diff);
         if (wide_diff != 0) ++bad;
     }
+    // Verify mxfp4_256_quant_pack_q8_0 + mxfp4_256_down_rows_fast_prepped matches native_quant_q8_0_slice +
+    // mxfp4_256_down_rows_fast bit-for-bit across nt=1..32 and split block ranges (simulating 8 NUMA nodes).
+    if constexpr (!basalt::platform::kArm64) {
+        if (cpu::cpu_avx2_ok()) {
+            constexpr int FF = 2304, H = 67, WTMAX = 32;  // 72 blocks, split into 8x9 blocks across NUMA nodes
+            constexpr int NB = FF / 32;
+            const size_t row_b = (size_t) NB * 17u;
+            std::vector<uint8_t> w((size_t) H * row_b);
+            std::mt19937 rng(0x9A8C7D6Eu);
+            for (uint8_t& b : w) b = (uint8_t) (rng() & 0xffu);
+            for (int r = 0; r < H; ++r)
+                for (int ib = 0; ib < NB; ++ib) w[(size_t) r * row_b + (size_t) ib * 17u] = (uint8_t) (118 + (rng() % 10));
+            std::normal_distribution<float> nd(0.0f, 1.5f);
+            std::vector<std::vector<float>> h(WTMAX, std::vector<float>(FF));
+            struct Q80P { uint16_t d; int8_t qs[32]; };
+            static_assert(sizeof(Q80P) == 34);
+            std::vector<std::vector<Q80P>> q80(WTMAX, std::vector<Q80P>(NB));
+            const void* qptrs[WTMAX];
+            for (int t = 0; t < WTMAX; ++t) {
+                for (int j = 0; j < FF; ++j) h[t][j] = (j % 17 == 0) ? 0.0f : nd(rng);
+                for (int j = 0; j < 32; ++j) h[t][64 + j] = 0.0f;  // all-zero block edge case
+                cpu::native_quant_q8_0_slice(h[t].data(), q80[t].data(), FF);
+                qptrs[t] = q80[t].data();
+            }
+            int qp_diff = 0;
+            for (int nt : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32}) {
+                const int np = (nt + 7) / 8;
+                std::vector<std::vector<uint8_t>> py(np);
+                std::vector<std::vector<cpu::Mxfp4FastBlkMeta>> pm(np);
+                cpu::Mxfp4FastPanelView views[4];
+                for (int p_i = 0; p_i < np; ++p_i) {
+                    const int t0 = p_i * 8;
+                    const int kp = std::min(8, nt - t0);
+                    py[p_i].resize((size_t) NB * (size_t) kp * 32u + 64u);
+                    uintptr_t addr = (reinterpret_cast<uintptr_t>(py[p_i].data()) + 63u) & ~uintptr_t(63u);
+                    void* y_aligned = reinterpret_cast<void*>(addr);
+                    pm[p_i].resize(NB);
+                    for (int g = 0; g < 8; ++g) {
+                        const float* hs[8];
+                        for (int k = 0; k < kp; ++k) hs[k] = h[t0 + k].data() + (size_t) (g * 9) * 32u;
+                        cpu::mxfp4_256_quant_pack_q8_0(hs, kp, g * 9, 9, y_aligned, pm[p_i].data());
+                    }
+                    views[p_i] = {y_aligned, pm[p_i].data(), kp};
+                }
+                std::vector<std::vector<float>> ref(nt, std::vector<float>(H, 0.f)), got(nt, std::vector<float>(H, 0.f));
+                float *rp[WTMAX], *gp[WTMAX];
+                for (int t = 0; t < nt; ++t) { rp[t] = ref[t].data(); gp[t] = got[t].data(); }
+                cpu::mxfp4_256_down_rows_fast(w.data(), row_b, FF, qptrs, nt, rp, 0, H, false, 0);
+                cpu::mxfp4_256_down_rows_fast_prepped(w.data(), row_b, FF, views, np, nt, gp, 0, H);
+                for (int t = 0; t < nt; ++t)
+                    for (int r = 0; r < H; ++r)
+                        if (std::memcmp(&ref[t][r], &got[t][r], 4) != 0) ++qp_diff;
+            }
+            std::printf("  quant_pack_prepped_avx2 (nt=1..32, FF=%d, H=%d): bit_diff=%d\n", FF, H, qp_diff);
+            if (qp_diff != 0) ++bad;
+        }
+    }
+
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;

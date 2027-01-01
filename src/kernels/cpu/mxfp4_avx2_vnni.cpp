@@ -17,3 +17,4 @@
 #define BASALT_MXFP4_VNNI 1
 #define BASALT_MXFP4_EXPORT(name) name##_vnni
 #include "mxfp4_avx2_rows.inc"
+#include "mxfp4_avx2_fast.inc"
