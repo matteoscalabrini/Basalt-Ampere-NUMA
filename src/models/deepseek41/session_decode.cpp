@@ -141,12 +141,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
                          (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
     const int wmax = can_win ? seg_max : 1;
+    const bool want_head = r.next_token != nullptr || r.logits != nullptr;
     for (int i = 0; i < r.n_tokens;) {
         const int w = std::min(wmax, r.n_tokens - i);
         const bool last = i + w == r.n_tokens;
+        const bool want_out = last && want_head;
         std::string err;
-        if (last && !prepare_draw(r, err)) return {model::Status::Error, err};
-        if (!step(r.tokens + i, w, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err,
+        if (want_out && !prepare_draw(r, err)) return {model::Status::Error, err};
+        if (!step(r.tokens + i, w, r.pos + i, want_out, last ? r.next_token : nullptr, last ? r.logits : nullptr, err,
                   /*last_row_only=*/true))
             return {model::Status::Error, err};
         i += w;

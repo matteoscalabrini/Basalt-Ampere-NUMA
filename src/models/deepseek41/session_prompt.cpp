@@ -5,12 +5,18 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
-    if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
+    if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) {
+        reclaim_lent_prompt();
+        return {model::Status::Error, kSkippedRows};
+    }
     sync_rewind(r.pos);
     settle_tier();
     {
         std::string fe;
-        if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
+        if (!flush_features(r.pos, fe)) {
+            reclaim_lent_prompt();
+            return {model::Status::Error, fe};
+        }
     }
     if (!in_prompt_ || r.pos == 0) {
         forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
@@ -240,7 +246,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
                                           const model::PrefillCallbacks& callbacks) {
     // No stop is given here: only an unsafe rewind is refused. whole_from_ stays across the picture, also when the read gives
     // way again before the text after it.
-    if (!can_resume(pos, std::numeric_limits<int64_t>::max())) return {model::Status::Error, kSkippedRows};
+    if (!can_resume(pos, std::numeric_limits<int64_t>::max())) {
+        reclaim_lent_prompt();
+        return {model::Status::Error, kSkippedRows};
+    }
     sync_rewind(pos);
     settle_tier();
     std::string err;
@@ -362,10 +371,8 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_cap, bool u
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
-            if (short_prompt_) {
-                m_.shared_prefill() = prefill_;
-                holder = this;
-            }
+            if (short_prompt_) m_.shared_prefill() = prefill_;
+            holder = this;
             return true;
         }
         prefill_.reset();
@@ -438,6 +445,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
+        t->release_peer_reduce();
         if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow_start();
     }
@@ -486,8 +494,9 @@ void Session::forget_tier_use() {
 }
 
 void Session::detach_short_prompt() {
-    if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
-    if (!short_prompt_ && (!prefill_ || prefill_ != m_.shared_prefill())) return;
+    const bool was_holder = m_.short_prompt_holder() == this;
+    if (was_holder) m_.short_prompt_holder() = nullptr;
+    if (!was_holder && !short_prompt_ && (!prefill_ || prefill_ != m_.shared_prefill())) return;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         cudaStreamSynchronize(stream_on(c));
@@ -517,10 +526,7 @@ void Session::reclaim_lent_prompt() {
     if (!m_.prompt_tier_lent()) return;
     m_.keep_prompt_open() = false;
     m_.prompt_tier_lent() = false;
-    if (void* holder = m_.short_prompt_holder(); holder && holder != this)
-        static_cast<Session*>(holder)->detach_short_prompt();
-    detach_short_prompt();
-    m_.clear_shared_prefill();
+    release_short_prompt();
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

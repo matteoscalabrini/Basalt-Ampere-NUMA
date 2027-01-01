@@ -276,6 +276,7 @@ std::string Session::kv_pool_line() const {
 
 // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
 uint64_t Session::kv_room_wanted(int64_t) {
+    if (m_.prompt_tier_lent()) return 0;
     uint64_t want = 0;
     std::string e;
     for (int c = 0; c < nc_; ++c) {
@@ -290,6 +291,7 @@ uint64_t Session::kv_room_wanted(int64_t) {
 // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the tiers' closed slots
 // open again.
 void Session::kv_room_take() {
+    if (m_.prompt_tier_lent()) return;
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
