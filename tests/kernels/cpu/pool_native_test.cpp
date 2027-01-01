@@ -675,5 +675,30 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // part_row_gran_split balance check: cover [0..rows] in gran multiples without collapsing into part 0
+    for (int tail : {0, 1, 2, 4, 8, 16, 32}) {
+        for (auto [rows, gran, parts] : std::vector<std::tuple<int, int, int>>{
+                 {2048, 32, 8}, {2304, 16, 20}, {5120, 128, 16}, {5120, 128, 32}, {5120, 128, 40}, {1024, 128, 6}}) {
+            int prev = cpu::ExpertPool::part_row_gran_split(0, parts, rows, gran, tail);
+            if (prev != 0) { std::printf("FAIL: part_row_gran_split start=%d\n", prev); ++bad; }
+            int max_span = 0;
+            for (int p = 1; p <= parts; ++p) {
+                const int cur = cpu::ExpertPool::part_row_gran_split(p, parts, rows, gran, tail);
+                if (cur < prev || cur % gran != 0 || cur > rows) {
+                    std::printf("FAIL: part_row_gran_split monotonic/gran p=%d cur=%d prev=%d\n", p, cur, prev);
+                    ++bad;
+                }
+                max_span = std::max(max_span, cur - prev);
+                prev = cur;
+            }
+            if (prev != rows) { std::printf("FAIL: part_row_gran_split end=%d != %d\n", prev, rows); ++bad; }
+            const int nblk = rows / gran;
+            if (parts < nblk && max_span > ((nblk + parts - 1) / parts + 2) * 2 * gran) {
+                std::printf("FAIL: part_row_gran_split tail collapse rows=%d gran=%d parts=%d tail=%d max=%d\n",
+                            rows, gran, parts, tail, max_span);
+                ++bad;
+            }
+        }
+    }
     return bad == 0 ? 0 : 1;
 }

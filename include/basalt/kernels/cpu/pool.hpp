@@ -95,6 +95,7 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
 
 class ExpertPool {
 public:
+    static int part_row_gran_split(int part, int parts, int rows, int gran, int tail);
     /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are never
     /// pinned to single cores (on multi-L3 non-hybrid hosts they are balanced across multi-core L3 groups while the OS
     /// places each worker within its group), and each owns one `ExpertScratch`, so nothing in the token path allocates.
@@ -298,12 +299,15 @@ private:
     // kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    struct alignas(64) WorkerState {
+        std::atomic<int32_t> v{kBetween};
+    };
+    std::unique_ptr<WorkerState[]> wstate_;
+    uint32_t count_parked() const;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index
     alignas(64) std::atomic<uint32_t> done_{0};
-    alignas(64) std::atomic<uint32_t> parked_{0};
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};
     // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
@@ -386,7 +390,8 @@ private:
     std::vector<int> numa_group_, numa_lid_, numa_gsize_;
     struct alignas(64) NumaCounter { std::atomic<int> v{0}; };
     NumaCounter numa_gu_left_[kMaxNuma];
-    struct alignas(64) NumaNodeExp { std::atomic<int> gu_left[kMaxSplitMulti]; };
+    NumaCounter numa_done_left_[kMaxNuma];
+    struct alignas(64) NumaNodeExp { NumaCounter gu_left[kMaxSplitMulti]; };
     NumaNodeExp numa_gu_exp_left_[kMaxNuma];
     NumaCounter numa_exp_ready_[kMaxSplitMulti];
     alignas(64) std::atomic<int> numa_nodes_ready_{0};
