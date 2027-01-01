@@ -1725,15 +1725,37 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
     gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
     // Pick wider 4-row-aligned chunks on the host-assisted node (~8 chunks/exp for n>=4, ~10-12 for small n)
     // to cut atomic RMWs and TokBufFast prep churn while preserving tail balance when core 0 joins late.
-    auto pick_chunk = [](int rows, int min_chunks) -> int {
+    // For single-expert batches (n==1), upgrade to an exact multiple of the host node's thread count (h_thr)
+    // only when it strictly improves sync balance without worsening the async (h_thr-1)-worker tail.
+    const int h_thr = (numa_host_group_ >= 0) ? (numa_gsize_arr_[numa_host_group_] + 1) : 0;
+    auto pick_chunk = [n, h_thr](int rows, int min_chunks) -> int {
+        int base_c = 0;
         const int cap = rows / (min_chunks > 0 ? min_chunks : 1);
         for (int c = (cap / 4) * 4; c >= 8; c -= 4) {
-            if (rows % c == 0) return c;
+            if (rows % c == 0) { base_c = c; break; }
         }
-        if (rows % 12 == 0) return 12;
-        if (rows % 16 == 0) return 16;
-        if (rows % 8 == 0) return 8;
-        return 0;
+        if (base_c == 0) {
+            if (rows % 12 == 0) base_c = 12;
+            else if (rows % 16 == 0) base_c = 16;
+            else if (rows % 8 == 0) base_c = 8;
+            else return 0;
+        }
+        if (n == 1 && h_thr >= 2) {
+            const int base_k = rows / base_c;
+            const int w = h_thr - 1;
+            if ((base_k % h_thr) != 0) {
+                const int base_async = (base_k + w - 1) / w;
+                for (int mult : {2, 3, 4}) {
+                    const int k = h_thr * mult;
+                    if (k <= base_k || (rows % k) != 0) continue;
+                    const int c = rows / k;
+                    if (c < 12 || (c % 4) != 0) continue;
+                    const int cand_async = (k + w - 1) / w;
+                    if (cand_async * base_k <= base_async * k) return c;
+                }
+            }
+        }
+        return base_c;
     };
     bool any_dirty = false;
     for (int i = 0; i < n; ++i)
