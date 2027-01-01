@@ -192,7 +192,20 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    int64_t keys, float* out, bool xq, int state) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+    // When every active cache has keys <= top_k, idx_scores/idx_topk return without reading queries:
+    // skip index-query norm/quantize/projection while keeping KV and index-key cache writes unchanged.
+    bool keys_only = true;
+    if (segs_.empty() || state == -1) {
+        keys_only = keys <= g_.top_k;
+    } else {
+        for (const Seg& sg : segs_) {
+            if (sg.keys > g_.top_k) {
+                keys_only = false;
+                break;
+            }
+        }
+    }
+    sdsa_keys(w, s, c, x, rows, pos, keys_only, xq, state);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
@@ -367,6 +380,20 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
+        // After sparse attention, routed expert merge + latent combine + lat_up touch disjoint buffers from
+        // sdsa() and shared_expert(), so run them on side_ concurrently with the mixer and shared MLP.
+        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa;
+        const auto finish = [&] {
+            const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
+            Mx8 warm_copy{};
+            const Mx8* warm = nullptr;
+            if (nb) {
+                warm_copy = nb->b.kind == Kind::Gdp ? nb->gdp.in : nb->b.kind == Kind::Mlp ? nb->up : nb->sdsa.qkv;
+                if (overlap) warm_copy.rows /= 4;   // leave bandwidth for the shared MLP
+                warm = &warm_copy;
+            }
+            moe_finish(w, b.moe, rows, true, w.routed, warm);
+        };
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             if (fork) {   // the card's own experts beside the mixer
@@ -382,6 +409,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 {
                     const bk::PdlScope pdl(true, true);
                     decode_own(w, b.moe, rows);
+                    if (overlap) finish();
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
@@ -397,10 +425,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
-        if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
-        const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-        const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-        moe_finish(w, b.moe, rows, true, w.routed, warm);
+        if (fork) {
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
+            else finish();
+        } else {
+            finish();
+        }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     if (only_block >= 0) {
