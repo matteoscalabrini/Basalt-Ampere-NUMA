@@ -36,6 +36,8 @@
 
 namespace basalt::kernels::cpu {
 
+struct Mxfp4FastBlkMeta;
+
 /// Max tokens packed into one NUMA MXFP4 ExpertJobMulti (L1D weight-reuse tiling avoids 2-4x DRAM re-reads).
 inline constexpr int kJobMaxT = 32;
 
@@ -412,6 +414,23 @@ private:
     size_t numa_hq_stride_ = 0;
     std::vector<float> numa_ff_;
     std::vector<uint8_t> numa_hq_;
+    // NUMA-local per-node intermediate ff buffers for dense mode 10 (eliminates cross-socket ff writes/reads).
+    bool numa_use_local_ff_ = false;
+    float* numa_ff_local_[kMaxNuma] = {};
+    size_t numa_ff_local_bytes_ = 0;
+    size_t numa_ff_local_stride_ = 0;
+    int numa_ff_local_max_nt_ = 0;
+    // NUMA-replicated pre-packed fast W_down activation panels for dense mode 10
+    // (eliminates both 64-core redundant prep_tokens_fast and cross-socket xGMI reads during W_down).
+    bool numa_use_fast_down_ = false;
+    int numa_fd_nrep_ = 0;               // number of NUMA-bound replicas (e.g. 2 sockets or G nodes)
+    int numa_fd_rep_of_[kMaxNuma] = {};  // replica index [0..numa_fd_nrep_-1] for each NUMA node g
+    int numa_fd_nb_ = 0;
+    size_t numa_fd_y_stride_ = 0;        // bytes of packed y per expert (64B-aligned)
+    size_t numa_fd_m_off_ = 0;           // byte offset of meta region within each replica allocation
+    size_t numa_fd_m_stride_ = 0;        // Mxfp4FastBlkMeta entries per expert
+    size_t numa_fd_rep_bytes_ = 0;       // mmap size per replica
+    uint8_t* numa_fd_rep_[kMaxNuma] = {};
     std::vector<ExpertJobMulti> fallback_jobs_;
     void split_wide_jobs(const ExpertJobMulti* jobs, int n, std::vector<ExpertJobMulti>& out) const;
     void prefetch_numa_down_until_ready(int e, int target, const uint8_t* p, size_t bytes) const;

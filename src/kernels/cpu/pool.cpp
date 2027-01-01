@@ -278,6 +278,18 @@ ExpertPool::~ExpertPool() {
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
     for (auto& t : threads_) t.join();
+    for (int g = 0; g < kMaxNuma; ++g) {
+        if (numa_ff_local_[g] != nullptr) {
+            basalt::platform::free_numa_bound(numa_ff_local_[g], numa_ff_local_bytes_);
+            numa_ff_local_[g] = nullptr;
+        }
+        if (numa_fd_rep_[g] != nullptr) {
+            basalt::platform::free_numa_bound(numa_fd_rep_[g], numa_fd_rep_bytes_);
+            numa_fd_rep_[g] = nullptr;
+        }
+    }
+    numa_ff_local_bytes_ = 0;
+    numa_fd_rep_bytes_ = 0;
     if (tune_low_ > 0)
         basalt::log::info("basalt", "expert pool: comparison unfinished at shutdown (%d of %d CPU decode batches)",
                           tune_run_, kTuneRuns * (1 + kTuneBlocks));
@@ -648,7 +660,7 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
         return e && e[0] == '1';
     }();
     auto run_gu = [&](const ExpertJobMulti& j, float* const* ff_off, int r0, int r1) {
-        const bool use_fast = !mxfp4_exact && j.nt >= 2;
+        const bool use_fast = !mxfp4_exact && j.nt >= 3;
         if (gateless) {
             if (use_fast)
                 mxfp4_256_down_rows_fast(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1,
@@ -674,24 +686,92 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                                   j.act_q8_1);
         }
     };
+    const bool use_local_ff = numa_use_local_ff_;
+    const bool use_fast_down = numa_use_fast_down_;
+    float* const lff_base = use_local_ff ? numa_ff_local_[g] : nullptr;
+    const int fd_nb = numa_fd_nb_;
+    const int g_nb = g_ff / 32;
+    const int g_b0 = g * g_nb;
+
+    auto ff_row = [&](int e, int t) -> float* {
+        return numa_use_wide_ ? (numa_ff_.data() + ((size_t) e * (size_t) numa_max_nt_ + (size_t) t) * numa_ff_stride_)
+                              : split_multi_[(size_t) e].ff[t];
+    };
+    auto ff_slice = [&](int e, int t) -> float* {
+        return use_local_ff
+                   ? (lff_base + ((size_t) e * (size_t) numa_ff_local_max_nt_ + (size_t) t) * numa_ff_local_stride_)
+                   : (ff_row(e, t) + g_ff_r0);
+    };
+    auto hq_row = [&](int e, int t) -> uint8_t* {
+        return numa_use_wide_ ? (numa_hq_.data() + ((size_t) e * (size_t) numa_max_nt_ + (size_t) t) * numa_hq_stride_)
+                              : split_multi_[(size_t) e].hq[t];
+    };
+    const int fd_nrep = numa_fd_nrep_;
+    const int fd_my_rep = numa_fd_rep_of_[g];
+    const size_t fd_m_off = numa_fd_m_off_;
+    auto quant_node_expert = [&](int e) {
+        const ExpertJobMulti& jx = mjobs_[e];
+        if (use_fast_down && jx.nt >= 3) {
+            const int np = (jx.nt + 7) / 8;
+            // Quantize & pack node g's local slice once into a tiny L1-resident scratch, then broadcast to replicas.
+            alignas(64) static thread_local uint8_t tmp_y[512 * 8 * 32];
+            alignas(64) static thread_local Mxfp4FastBlkMeta tmp_m[512];
+            const size_t m_bytes = (size_t) g_nb * sizeof(Mxfp4FastBlkMeta);
+            for (int p = 0; p < np; ++p) {
+                const int t0 = p * 8;
+                const int kp = (std::min)(8, jx.nt - t0);
+                const float* hs[8];
+                for (int k = 0; k < kp; ++k) hs[k] = ff_slice(e, t0 + k);
+                if (fd_nrep == 1 || g_nb > 512) {
+                    for (int rep = 0; rep < fd_nrep; ++rep) {
+                        uint8_t* ey = numa_fd_rep_[rep] + (size_t) e * numa_fd_y_stride_;
+                        Mxfp4FastBlkMeta* em =
+                            reinterpret_cast<Mxfp4FastBlkMeta*>(numa_fd_rep_[rep] + fd_m_off) + (size_t) e * numa_fd_m_stride_;
+                        mxfp4_256_quant_pack_q8_0(hs, kp, g_b0, g_nb, ey + (size_t) t0 * (size_t) fd_nb * 32u,
+                                                  em + (size_t) p * (size_t) fd_nb);
+                    }
+                } else {
+                    mxfp4_256_quant_pack_q8_0(hs, kp, 0, g_nb, tmp_y, tmp_m);
+                    const size_t y_bytes = (size_t) g_nb * (size_t) kp * 32u;
+                    const size_t y_off = (size_t) t0 * (size_t) fd_nb * 32u + (size_t) g_b0 * (size_t) kp * 32u;
+                    const size_t m_idx = (size_t) p * (size_t) fd_nb + (size_t) g_b0;
+                    for (int rep = 0; rep < fd_nrep; ++rep) {
+                        uint8_t* ey = numa_fd_rep_[rep] + (size_t) e * numa_fd_y_stride_;
+                        Mxfp4FastBlkMeta* em =
+                            reinterpret_cast<Mxfp4FastBlkMeta*>(numa_fd_rep_[rep] + fd_m_off) + (size_t) e * numa_fd_m_stride_;
+                        std::memcpy(ey + y_off, tmp_y, y_bytes);
+                        std::memcpy(em + m_idx, tmp_m, m_bytes);
+                    }
+                }
+            }
+        } else {
+            for (int t = 0; t < jx.nt; ++t)
+                native_quant_q8_0_slice(ff_slice(e, t), hq_row(e, t) + hq_off, g_ff);
+        }
+    };
     auto run_down = [&](int e, const ExpertJobMulti& j, const void* const* hqp, float* const* out_off, int r0, int r1) {
-        const bool use_fast = !mxfp4_exact && j.nt >= 2;
-        if (use_fast) {
+        const bool use_fast = !mxfp4_exact && j.nt >= 3;
+        if (use_fast && use_fast_down) {
+            const int np = (j.nt + 7) / 8;
+            const uint8_t* rep_base = numa_fd_rep_[fd_my_rep];
+            const uint8_t* ey = rep_base + (size_t) e * numa_fd_y_stride_;
+            const Mxfp4FastBlkMeta* em =
+                reinterpret_cast<const Mxfp4FastBlkMeta*>(rep_base + fd_m_off) + (size_t) e * numa_fd_m_stride_;
+            Mxfp4FastPanelView views[4];
+            for (int p = 0; p < np; ++p) {
+                const int t0 = p * 8;
+                const int kp = (std::min)(8, j.nt - t0);
+                views[p] = {ey + (size_t) t0 * (size_t) fd_nb * 32u, em + (size_t) p * (size_t) fd_nb, kp};
+            }
+            mxfp4_256_down_rows_fast_prepped(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, views, np, j.nt,
+                                             out_off, r0, r1);
+        } else if (use_fast) {
             const uint64_t d_tag = gu_tag | (((uint64_t) e & 0x7ffull) << 1) | 1ull;
             mxfp4_256_down_rows_fast(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, r0, r1,
                                      false, d_tag);
         } else {
             mxfp4_256_down_rows(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, r0, r1);
         }
-    };
-
-    auto ff_row = [&](int e, int t) -> float* {
-        return numa_use_wide_ ? (numa_ff_.data() + ((size_t) e * (size_t) numa_max_nt_ + (size_t) t) * numa_ff_stride_)
-                              : split_multi_[(size_t) e].ff[t];
-    };
-    auto hq_row = [&](int e, int t) -> uint8_t* {
-        return numa_use_wide_ ? (numa_hq_.data() + ((size_t) e * (size_t) numa_max_nt_ + (size_t) t) * numa_hq_stride_)
-                              : split_multi_[(size_t) e].hq[t];
     };
 
     if (numa_host_assist_ && g == numa_host_group_) {
@@ -716,20 +796,15 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                 }
             }
             float* ff_off[kJobMaxT];
-            for (int t = 0; t < j.nt; ++t) ff_off[t] = ff_row(e, t) + g_ff_r0;
+            for (int t = 0; t < j.nt; ++t) ff_off[t] = ff_slice(e, t);
             run_gu(j, ff_off, r0, r0 + gu_ch);
             if (pipe) {
                 if (numa_gu_exp_left_[g].gu_left[e].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    for (int t = 0; t < j.nt; ++t)
-                        native_quant_q8_0_slice(ff_row(e, t) + g_ff_r0, hq_row(e, t) + hq_off, g_ff);
+                    quant_node_expert(e);
                     numa_exp_ready_[e].v.fetch_add(1, std::memory_order_acq_rel);
                 }
             } else if (numa_h_gu_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == gu_tot) {
-                for (int ex = 0; ex < n_exp; ++ex) {
-                    const ExpertJobMulti& jx = mjobs_[ex];
-                    for (int t = 0; t < jx.nt; ++t)
-                        native_quant_q8_0_slice(ff_row(ex, t) + g_ff_r0, hq_row(ex, t) + hq_off, g_ff);
-                }
+                for (int ex = 0; ex < n_exp; ++ex) quant_node_expert(ex);
                 numa_nodes_ready_.fetch_add(1, std::memory_order_acq_rel);
             }
         }
@@ -794,12 +869,11 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
             }
         }
         float* ff_off[kJobMaxT];
-        for (int t = 0; t < j.nt; ++t) ff_off[t] = ff_row(e, t) + g_ff_r0;
+        for (int t = 0; t < j.nt; ++t) ff_off[t] = ff_slice(e, t);
         run_gu(j, ff_off, w_r0, w_r1);
         if (pipe && !sparse_down) {
             if (numa_gu_exp_left_[g].gu_left[e].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                for (int t = 0; t < j.nt; ++t)
-                    native_quant_q8_0_slice(ff_row(e, t) + g_ff_r0, hq_row(e, t) + hq_off, g_ff);
+                quant_node_expert(e);
                 numa_exp_ready_[e].v.fetch_add(1, std::memory_order_acq_rel);
             }
         }
@@ -821,11 +895,7 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                     }
                 }
             } else {
-                for (int e = 0; e < n_exp; ++e) {
-                    const ExpertJobMulti& j = mjobs_[e];
-                    for (int t = 0; t < j.nt; ++t)
-                        native_quant_q8_0_slice(ff_row(e, t) + g_ff_r0, hq_row(e, t) + hq_off, g_ff);
-                }
+                for (int e = 0; e < n_exp; ++e) quant_node_expert(e);
             }
             numa_nodes_ready_.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -1479,13 +1549,109 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
         const char* e = std::getenv("BASALT_NUMA_PIPE");
         return !e || e[0] != '0';
     }();
+    static const bool mxfp4_exact = [] {
+        const char* e = std::getenv("BASALT_MXFP4_EXACT");
+        return e && e[0] == '1';
+    }();
+    static const bool wide_t_on = [] {
+        const char* e = std::getenv("BASALT_MXFP4_WIDE_T");
+        return !e || e[0] != '0';
+    }();
     const bool use_wide = (max_nt > MAXT);
+    bool use_local_ff = false;
+    if (!sparse_down) {
+        const size_t lff_stride = ((size_t) g_ff + 15u) & ~(size_t) 15u;
+        const size_t need_b = (((size_t) n * (size_t) max_nt * lff_stride * sizeof(float)) + 4095u) & ~(size_t) 4095u;
+        if (numa_ff_local_bytes_ < need_b || numa_ff_local_[0] == nullptr) {
+            for (int g = 0; g < numa_G_; ++g) {
+                if (numa_ff_local_[g] != nullptr) {
+                    basalt::platform::free_numa_bound(numa_ff_local_[g], numa_ff_local_bytes_);
+                    numa_ff_local_[g] = nullptr;
+                }
+            }
+            numa_ff_local_bytes_ = 0;
+            bool ok = true;
+            for (int g = 0; g < numa_G_; ++g) {
+                void* p = basalt::platform::alloc_numa_bound(need_b, numa_node_id_[g]);
+                if (p == nullptr) { ok = false; break; }
+                numa_ff_local_[g] = static_cast<float*>(p);
+            }
+            if (ok) {
+                numa_ff_local_bytes_ = need_b;
+            } else {
+                for (int g = 0; g < numa_G_; ++g) {
+                    if (numa_ff_local_[g] != nullptr) {
+                        basalt::platform::free_numa_bound(numa_ff_local_[g], need_b);
+                        numa_ff_local_[g] = nullptr;
+                    }
+                }
+            }
+        }
+        if (numa_ff_local_bytes_ >= need_b && numa_ff_local_[0] != nullptr) {
+            use_local_ff = true;
+            numa_ff_local_stride_ = lff_stride;
+            numa_ff_local_max_nt_ = max_nt;
+        }
+    }
+    bool use_fast_down = (!mxfp4_exact && !sparse_down && max_nt >= 3 && cpu_avx2_ok() &&
+                          (wide_t_on || !use_wide));
+    if (use_fast_down) {
+        // Replicate pre-packed fast W_down activations per socket half (node 0 and node G/2): eliminates both
+        // 64-core redundant prep_tokens_fast and cross-socket xGMI reads while keeping broadcast writes 4x smaller
+        // than per-node replication on 8-node NPS4.
+        const int nrep = (numa_G_ >= 2) ? 2 : 1;
+        const int nb_ff = (int) f.n_ff / 32;
+        const int max_np = (max_nt + 7) / 8;
+        const size_t y_stride = (((size_t) max_nt * (size_t) nb_ff * 32u) + 63u) & ~(size_t) 63u;
+        const size_t m_stride = (size_t) max_np * (size_t) nb_ff;
+        const size_t m_off = (((size_t) n * y_stride) + 63u) & ~(size_t) 63u;
+        const size_t need_b = ((m_off + (size_t) n * m_stride * sizeof(Mxfp4FastBlkMeta)) + 4095u) & ~(size_t) 4095u;
+        if (numa_fd_rep_bytes_ < need_b || numa_fd_nrep_ != nrep || numa_fd_rep_[0] == nullptr) {
+            for (int r = 0; r < kMaxNuma; ++r) {
+                if (numa_fd_rep_[r] != nullptr) {
+                    basalt::platform::free_numa_bound(numa_fd_rep_[r], numa_fd_rep_bytes_);
+                    numa_fd_rep_[r] = nullptr;
+                }
+            }
+            numa_fd_rep_bytes_ = 0;
+            numa_fd_nrep_ = 0;
+            bool ok = true;
+            for (int r = 0; r < nrep; ++r) {
+                const int nd = numa_node_id_[(r == 0) ? 0 : (numa_G_ / 2)];
+                void* p = basalt::platform::alloc_numa_bound(need_b, nd);
+                if (p == nullptr) { ok = false; break; }
+                numa_fd_rep_[r] = static_cast<uint8_t*>(p);
+            }
+            if (ok) {
+                numa_fd_rep_bytes_ = need_b;
+                numa_fd_nrep_ = nrep;
+            } else {
+                for (int r = 0; r < nrep; ++r) {
+                    if (numa_fd_rep_[r] != nullptr) {
+                        basalt::platform::free_numa_bound(numa_fd_rep_[r], need_b);
+                        numa_fd_rep_[r] = nullptr;
+                    }
+                }
+            }
+        }
+        if (numa_fd_rep_bytes_ >= need_b && numa_fd_nrep_ == nrep && numa_fd_rep_[0] != nullptr) {
+            for (int g = 0; g < numa_G_; ++g) numa_fd_rep_of_[g] = (nrep == 2 && g >= numa_G_ / 2) ? 1 : 0;
+            numa_fd_nb_ = nb_ff;
+            numa_fd_y_stride_ = y_stride;
+            numa_fd_m_off_ = m_off;
+            numa_fd_m_stride_ = m_stride;
+        } else {
+            use_fast_down = false;
+        }
+    }
     if (use_wide) {
         const size_t ff_stride = ((size_t) f.n_ff + 15u) & ~(size_t) 15u;
         const size_t hq_stride = (((size_t) (f.n_ff / 32) * 34u) + 63u) & ~(size_t) 63u;
-        const size_t need_ff = (size_t) n * (size_t) max_nt * ff_stride;
+        if (!use_local_ff) {
+            const size_t need_ff = (size_t) n * (size_t) max_nt * ff_stride;
+            if (numa_ff_.size() < need_ff) numa_ff_.resize(need_ff);
+        }
         const size_t need_hq = (size_t) n * (size_t) max_nt * hq_stride;
-        if (numa_ff_.size() < need_ff) numa_ff_.resize(need_ff);
         if (numa_hq_.size() < need_hq) numa_hq_.resize(need_hq);
         numa_max_nt_ = max_nt;
         numa_ff_stride_ = ff_stride;
@@ -1495,6 +1661,8 @@ bool ExpertPool::try_start_numa_batch(const NativeFmt& f, ExpertJobMulti* jobs, 
     mjobs_ = jobs;
     fused_n_ = n;
     numa_use_wide_ = use_wide;
+    numa_use_local_ff_ = use_local_ff;
+    numa_use_fast_down_ = use_fast_down;
     numa_sparse_down_ = sparse_down;
     gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
     // Pick wider 4-row-aligned chunks on the host-assisted node (~8 chunks/exp for n>=4, ~10-12 for small n)
