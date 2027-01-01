@@ -94,8 +94,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
-                // Ready for PrefillRequest::queued_more at integration: `!r.between && (r.queued_more || m_.keep_prompt_open())`.
-                const bool keep_open = !r.between && m_.keep_prompt_open();
+                const bool keep_open = !r.between && (r.queued_more || m_.keep_prompt_open());
                 close_prompt_path(/*reset_prompt=*/true, keep_open);
             } else if (r.between) {   // the windows run on the whole tier between the chunks
                 reopen_plan_ = plan_tokens;

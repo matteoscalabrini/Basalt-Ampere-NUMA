@@ -170,8 +170,7 @@ public:
         return dump_dir_.empty() ? prefillp::batch_seg_max_rows(kMaxWindow, m_.max_spec_window(), m_.batch_rows()) : 1;
     }
     int64_t prompt_fold_turn_limit() const override { return prefillp::prompt_fold_limit(prompt_fold_window()); }
-    // Ready for 1-line merge hook with serve-sched's adapter.hpp:
-    // int64_t prompt_fold_max_rows() const override { return prompt_fold_turn_limit(); }
+    int64_t prompt_fold_max_rows() const override { return prompt_fold_turn_limit(); }
     bool copy_drafts() const override { return max_window() > 1; }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
