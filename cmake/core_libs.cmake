@@ -252,6 +252,13 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME peer_reassign_test COMMAND peer_reassign_test)
   set_tests_properties(peer_reassign_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+  add_executable(peer_mapped_input_test tests/core/peer_mapped_input_test.cpp)
+  target_include_directories(peer_mapped_input_test PRIVATE include ${_gpu_include_directories})
+  target_link_libraries(peer_mapped_input_test PRIVATE tiers ${_gpu_runtime_target})
+  basalt_embed_manifest(peer_mapped_input_test)
+  basalt_gpu_test(NAME peer_mapped_input_test COMMAND peer_mapped_input_test)
+  set_tests_properties(peer_mapped_input_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
   target_link_libraries(host_registration_test PRIVATE tiers)
   basalt_embed_manifest(host_registration_test)

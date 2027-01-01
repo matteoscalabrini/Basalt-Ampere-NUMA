@@ -132,7 +132,7 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, pack->experts[(size_t) layer].layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            if (!ps[c]->launch_layout(layer, pack->experts[(size_t) layer].layout, x_m, ids_m, rows, k, kind.data(), err, out_m, rows <= kRows)) {
                 fail("the second card: " + err);
                 return;
             }

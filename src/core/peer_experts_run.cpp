@@ -282,6 +282,15 @@ bool PeerExperts::preload_kernels(std::string& err) {
     return ck(cudaStreamSynchronize(s), "peer kernel preload", err);
 }
 
+bool PeerExperts::map_activations(const float* x, std::string& err) {
+    if (x == x_host_) return true;
+    void* device = nullptr;
+    if (!ck(cudaHostGetDevicePointer(&device, const_cast<float*>(x), 0), "mapped activations", err)) return false;
+    x_map_ = static_cast<const float*>(device);
+    x_host_ = x;
+    return true;
+}
+
 bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
                       std::string& err, bool overlap_stream) {
     if (win_rem_ > 0) abort_window();
@@ -295,10 +304,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         scratch_off_ = 0;
         fetched_groups_ = fetched_rows_ = 0;
         On on(device_);
-        if (x != x_host_) {
-            if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
-            x_host_ = x;
-        }
+        if (!map_activations(x, err)) return false;
         if (L.gate_softcap > 0.f || L.up_softcap > 0.f || L.gelu) {
             err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
             return false;
@@ -314,10 +320,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     }
     On on(device_);
     const cudaStream_t s = stream_;
-    if (x != x_host_) {
-        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
-        x_host_ = x;
-    }
+    if (!map_activations(x, err)) return false;
     armed_stq_ = false;
     const Meta dm(d_meta_, cap);
     const bool use_tile = tile_layer(L, cc_major_);
@@ -791,7 +794,7 @@ bool PeerExperts::run_fetched(std::string& err) {
 }
 
 bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
-                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out) {
+                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out, bool mapped_input) {
     const bool direct = out != nullptr;
     launched_direct_ = false;
     launched_rows_ = 0;
@@ -819,15 +822,24 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
                   "results", err);
     }
     const Meta dm(d_meta_, cap);
-    if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
-        !ck(cudaMemcpyAsync(d_meta_, h_meta_, (size_t) dm.base_words * sizeof(uint32_t), cudaMemcpyHostToDevice, s), "plan", err))
-        return false;
-    if (tile_layer(L)) {
+    const bool tile = tile_layer(L);
+    if (mapped_input && direct && meta_map_ && !tile) {
+        // As in arm, read the mapped rows and stage the plan in the quantizer's launch.
+        if (!map_activations(x, err)) return false;
+        std::atomic_thread_fence(std::memory_order_release);
+        basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, dm.base_words, s, lead_fm_);
+    } else {
+        const size_t bytes = (size_t) (n_tok * n_embd_) * sizeof(float);
+        if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, bytes, cudaMemcpyHostToDevice, s), "input", err) ||
+            !ck(cudaMemcpyAsync(d_meta_, h_meta_, (size_t) dm.base_words * sizeof(uint32_t), cudaMemcpyHostToDevice, s), "plan", err))
+            return false;
+        if (!tile) basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s, lead_fm_);
+    }
+    if (tile) {
         basalt::kernels::PdlScope peer_plain(false);
         basalt::kernels::moe::rows_xh(L, d_x_, (int) n_tok, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
         tile_experts(L, (int) n_expert_, dm, rows, d_q8_, d_scratch_, d_out_, s);
     } else {
-        basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s, lead_fm_);
         basalt::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);   // several entries per expert
         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
         basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, groups, rows, d_q8_,
