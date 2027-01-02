@@ -78,6 +78,7 @@ int main(int argc, char** argv) {
     req.sessions = 4;   // 0,1 = batched pair; 2,3 = solo twins
     req.spec = 6;
     req.reproducible = true;
+    req.diag_tier_frozen = true;   // pin expert placement so batch and solo twins run every expert on the same device
 
     model::Started started;
     need(adapter->start(req, started), "start");
@@ -151,23 +152,28 @@ int main(int argc, char** argv) {
         solo1.logits = d1_log_s.data();
         need(s[3]->decode_window(solo1), "solo decoding window round 1");
 
-        check(r1_b == r1_s, "round 1 reading next_token matches solo twin");
+        check(r1_b == r1_s, "round 1 reading next_token matches solo twin (" +
+                                std::to_string(r1_b) + " vs " + std::to_string(r1_s) + ")");
         const LogitDiff rd = compare_logits(r1_log_b.data(), r1_log_s.data(), vocab);
         check(rd.arg_a == rd.arg_b && rd.max_abs <= 1e-2f && rd.cosine >= 0.99999,
               "round 1 reading logits parity (max_abs=" + std::to_string(rd.max_abs) +
-                  ", cos=" + std::to_string(rd.cosine) + ")");
+                  ", cos=" + std::to_string(rd.cosine) + ", arg=" + std::to_string(rd.arg_a) +
+                  "/" + std::to_string(rd.arg_b) + ")");
 
         bool dec_exact = true;
         float dec_max_abs = 0.0f;
+        double dec_min_cos = 1.0;
         for (int t = 0; t < 4; ++t) {
             dec_exact = dec_exact && (d1_b[t] == d1_s[t]);
             const LogitDiff dd = compare_logits(d1_log_b.data() + (size_t) t * vocab,
                                                 d1_log_s.data() + (size_t) t * vocab, vocab);
             dec_exact = dec_exact && (dd.arg_a == dd.arg_b);
             dec_max_abs = std::max(dec_max_abs, dd.max_abs);
+            dec_min_cos = std::min(dec_min_cos, dd.cosine);
         }
-        check(dec_exact && dec_max_abs <= 1e-2f,
-              "round 1 decoding 4-row picks & logits parity (max_abs=" + std::to_string(dec_max_abs) + ")");
+        check(dec_exact && dec_max_abs <= 1e-2f && dec_min_cos >= 0.99999,
+              "round 1 decoding 4-row picks & logits parity (max_abs=" + std::to_string(dec_max_abs) +
+                  ", min_cos=" + std::to_string(dec_min_cos) + ")");
     }
 
     // Round 2: head==0 reading segment (next_token == nullptr && logits == nullptr) beside a 3-row decoding segment.
@@ -239,7 +245,8 @@ int main(int argc, char** argv) {
         rf.next_token = nullptr;
         rf.row_tokens = full_picks;
         need(s[2]->decode_window(rf), "sampled full row_tokens decode_window");
-        check(tail_pick == full_picks[3], "sampled tail-only pick matches row_tokens[T-1] bit-for-bit");
+        check(tail_pick == full_picks[3], "sampled tail-only pick matches row_tokens[T-1] bit-for-bit (" +
+                                              std::to_string(tail_pick) + " vs " + std::to_string(full_picks[3]) + ")");
     }
 
     // ---- Test 3: Shared Prefill/AttnBatch cross-slot rebind + admissions_follow reclaim parity ----
